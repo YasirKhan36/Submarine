@@ -1,0 +1,71 @@
+# How Submarine works
+
+## One rule: you answer questions, Submarine places things
+
+Every thing stores only what you told Submarine about it. Its position is never stored. It's worked out from those answers and the clock, every frame.
+
+| You tell it | Stored as |
+|---|---|
+| Task or creature (an idea) | `kind` (stored as `task` or `idea`) |
+| How much it matters (one continuous fader, no numbers) | `buoyancy` (0 to 1) |
+| A deadline, if there is one | `due` |
+| How early to bring it back before that deadline | `earlyDays` (optional; if unset, more buoyant = earlier, up to 2 weeks) |
+| "Keep it on the surface" | `pinned` |
+
+From those, `Sea` in `SubmarineCore.swift` works out one date, **when it surfaces**:
+
+- With a deadline, it surfaces at the deadline minus the lead time.
+- Without one, it surfaces at the time it sank plus a rise time set by buoyancy: `90 ^ ((1 − buoyancy) / 0.75)` days. That's the exact inverse of the timed depth scale, so the fader moves things evenly through the timed water: 1 is tomorrow, 0.67 a week, 0.42 a month, just above 0.25 three months.
+- At buoyancy 0.25 and below it rests in the **Still Deep** and has no clock at all. It never comes back on its own; it waits until you go down and get it (or drag it up).
+- Pinned things are always up.
+
+Something is **up** (on the surface, "think about it now") when it's pinned or its date has passed. Nothing ever sinks again on its own.
+
+**Depth** above the **thermocline** is the time until it surfaces, on a log scale from tomorrow down to three months, so tomorrow and next week sit clearly apart near the top. Below the thermocline is the **Still Deep**, where time stops mattering: the home for things with no date. There, depth is only buoyancy (lighter rests higher), and the Still Deep grows taller with what's in it, so years of ideas never pile up. Deadlines more than three months off wait at the mooring at the top of the Still Deep and cross the thermocline when they're three months away. The bands are named Surface, Shallows (under a week), Twilight (under a month), Midnight (under three months) and the Still Deep. No names, rulers or lines are drawn in the water; depth reads from the light.
+
+**Size** is buoyancy, everywhere. More buoyant things also rise faster when the submarine releases them.
+
+**Defaults when you drop something in:** a plain task floats on the surface now; a creature with no date sinks to the Still Deep (buoyancy 0.18) and rests there; a creature or task with a deadline sinks until its lead time before the deadline. Once you move the fader, the defaults stop changing.
+
+## Moving things rewrites the answers (Y → X)
+
+When you drag something to a new depth, Submarine finds the answer that would put it there, and the thing settles where you dropped it:
+
+- **No deadline:** the buoyancy for exactly that rise time (no snapping). The clock restarts from now.
+- **Deadline:** how early it surfaces. The deadline itself never moves by dragging.
+- **Up through the surface:** it gets pinned to the surface. A creature dragged up through the surface becomes a task.
+
+## Vocabulary
+
+| Thing | Word in the UI | In the world |
+|---|---|---|
+| A task | Task | a buoy |
+| An idea | Creature | a glowing creature; in the Still Deep it wanders inside its own random reach and now and then pops a little higher before sinking back (purely visual, never saved) |
+| A curious idea | Floater | a creature one buoyancy step above the Still Deep (0.2 to 0.25): timeless like the Still Deep, but it wanders up as high as two weeks deep. It's shy: when the pointer comes close it stops, flashes once and darts back down, and a quick click catches it (purely visual, never saved) |
+| Now | Surface (in Daylight) | on the water |
+| Later | The Deep | under the water |
+| How much it matters | Buoyancy | how big it is, how fast it rises, how soon it comes back |
+| A deadline | Deadline (the calendar button) | a cloud overhead that darkens and rains as the date gets closer |
+| Finish a task | Settle | a bird carries it away |
+| Let something go unfinished | Let drift | it drifts off the edge |
+| Add something | Drop it in | the submarine releases it |
+
+Settled and drifted things are removed from the sea file. Undo is available for 6 seconds.
+
+## The two windows
+
+- **The menu bar popup** is for getting things done. It shows the sky (where finishing happens), the surface, and the shallows, where the submarine patrols. The deep is out of sight until you scroll under. The surface pushes back first, and trackpad momentum can't throw you back up through it.
+- **The full window** is for seeing and organizing everything:
+  - **Sea:** the whole depth at once, with a ruler on the right edge, plus its own submarine.
+  - **Dive Spec:** the panel for whatever is selected. It shows what you told Submarine, Buoyancy, the deadline, and notes.
+  - **Tide Table:** what surfaces when.
+  - **Settings.**
+
+## Art
+
+All sea artwork is generated procedurally at Retina (`@2x`) resolution with CoreGraphics in `SeaArt.swift` (`Art`) — no external bitmap assets — paired with matching nautical field-glass chrome and custom canvas emblems in `SubmarineViews.swift`.
+
+- **Lighting & value hierarchy:** One global upper-right key light (matching the sun or moon) drives sky highlights, angled crepuscular light shafts, subsurface caustics, cloud rims, buoy speculars, and submarine deck sheen, while cool water bounce fills undersides. Background silhouettes (coastal shelves, swaying kelp, pelagic fish, abyssal wreck, marine snow) stay peripheral and value-compressed so tasks and ideas always remain the highest-contrast elements.
+- **Metaphor-first silhouettes:** Tasks are enameled maritime buoys with a coral-vermilion surface band (shifting to ocean-absorbed sea-glass underwater), riveted brass seam, top lantern beacon that softly pulses with deadline urgency, and a subtle fathom mooring chain when sunk. Ideas are translucent bioluminescent medusa blooms in three deterministic silhouettes whose glow and tendril motion scale with buoyancy.
+- **Atmosphere & micro-detail:** The sky shifts gently across real clock hours (dawn, day, golden hour, dusk, moonlit night) with ordered-dithered ocean depths, layered ocean swell, volumetric deadline storm clouds, an illustrated seabird that sheds drifting feathers on settle, splash rings, glossy bubble trails, and soft abyssal silt wisps.
+- **Performance:** Animated shapes avoid per-frame `SKShapeNode` tessellation and `glowWidth` in favor of cached `SKTexture` sprites, GPU-scrolling idle wave tiles, and cached layouts, targeting 60 fps under ~10% idle CPU.

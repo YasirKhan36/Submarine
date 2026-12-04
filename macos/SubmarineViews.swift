@@ -1,0 +1,2536 @@
+import AppKit
+import ServiceManagement
+import SpriteKit
+import SwiftUI
+
+// MARK: - Shared state for the popup, the window, and both seas
+
+@MainActor final class SeaModel: ObservableObject {
+    struct LastGone { let thing: Thing; let how: Gone.How }
+    struct Arrival { let external: Bool; var shown = false }
+
+    private struct PendingPatch {
+        var kind: Kind?
+        var title: String?
+        var notes: String?
+        var buoyancy: Double?
+        var due: Date??
+        var earlyDays: Int??
+        var pinned: Bool?
+        var sunkAt: Date?
+
+        mutating func recordDiff(from old: Thing, to new: Thing) {
+            if new.kind != old.kind { kind = new.kind }
+            if new.title != old.title { title = new.title }
+            if new.notes != old.notes { notes = new.notes }
+            if new.buoyancy != old.buoyancy { buoyancy = new.buoyancy }
+            if new.due != old.due { due = .some(new.due) }
+            if new.earlyDays != old.earlyDays { earlyDays = .some(new.earlyDays) }
+            if new.pinned != old.pinned { pinned = new.pinned }
+            if new.sunkAt != old.sunkAt { sunkAt = new.sunkAt }
+        }
+
+        func apply(to thing: inout Thing) {
+            if let kind { thing.kind = kind }
+            if let title { thing.title = title }
+            if let notes { thing.notes = notes }
+            if let buoyancy { thing.buoyancy = buoyancy }
+            if let due { thing.due = due }
+            if let earlyDays { thing.earlyDays = earlyDays }
+            if let pinned { thing.pinned = pinned }
+            if let sunkAt { thing.sunkAt = sunkAt }
+        }
+    }
+
+    @Published private(set) var things: [Thing] = []
+    @Published private(set) var gone: [Gone] = []
+    @Published var selectedID: UUID? {
+        didSet {
+            if oldValue != selectedID { flushPendingWrites() }
+            if selectedID != nil && captureOpen { captureOpen = false }
+        }
+    }
+    @Published var captureOpen = false {
+        didSet {
+            if !captureOpen {
+                draft = nil
+                if captureCalendarOpen { captureCalendarOpen = false }
+            }
+        }
+    }
+    @Published var captureCalendarOpen = false
+    /// The thing being typed in the hatch. Not @Published: only the sea reads it (every frame), and publishing
+    /// it re-rendered the whole popup on every keystroke.
+    var draft: Thing?
+    /// Full-window Sonar Find filter (highlights matching buoys & creatures in the sea without mutating anything).
+    @Published var sonarQuery: String = ""
+    /// Monotonic counter incremented on manual Sonar Ping button taps (read by SeaScene).
+    var sonarPingSeq: Int = 0
+    /// Read-only Optical Tide Scrub peek offset in days (0 = now, up to 90d). Non-published to avoid SwiftUI churn.
+    var previewDaysOffset: Double = 0
+    var previewScrubbing: Bool = false
+    @Published var lastGone: LastGone?
+    @Published var hatch: [CGPoint] = [CGPoint(x: 180, y: 300), CGPoint(x: 200, y: 200)]
+    @Published var problem: String?
+    @Published var popupVisible = false
+    @Published var windowVisible = false
+    /// New things waiting to be released by a submarine. external = true means it came from outside (an agent, the command line):
+    /// the submarine hears it on the radio first.
+    var arrivals: [UUID: Arrival] = [:]
+    var pendingSettles: [UUID] = []
+    var pendingDrifts: [UUID] = []
+    var openWindow: () -> Void = {}
+    @Published var windowTab: WindowRoot.Tab = .sea
+    func showSeaTab() { windowTab = .sea }
+    func showConnectionsTab() { windowTab = .connections }
+    /// Settings → "Show the welcome again".
+    var showWelcome: () -> Void = {}
+    var onSeaChanged: () -> Void = {}
+    let store: Store
+    private var clearGone: DispatchWorkItem?
+    private var watcher: DispatchSourceFileSystemObject?
+    private var reloadSoon: DispatchWorkItem?
+    private var writeSoon: DispatchWorkItem?
+    private var pendingPatches: [UUID: PendingPatch] = [:]
+    private var lastFileStamp: FileStamp?
+    private var hasLoadedOnce = false
+
+    init(store: Store) {
+        self.store = store
+        reload()
+        watch()
+    }
+
+    var selected: Thing? { things.first { $0.id == selectedID } }
+
+    /// After a failed read nothing is written, so a damaged sea file is never replaced by an empty one.
+    private var readOnly = false
+
+    func reload() {
+        if !pendingPatches.isEmpty {
+            flushPendingWrites()
+            return
+        }
+        let stamp = FileStamp.of(store.url)
+        if hasLoadedOnce && stamp != nil && stamp == lastFileStamp { return }
+        do {
+            let file = try store.loadFile()
+            lastFileStamp = stamp
+            let known = Set(things.map(\.id))
+            if hasLoadedOnce {
+                for t in file.things where !known.contains(t.id) && arrivals[t.id] == nil {
+                    arrivals[t.id] = Arrival(external: true)
+                }
+            }
+            let firstLoad = !hasLoadedOnce
+            hasLoadedOnce = true
+            let changed = file.things != things || file.gone != gone
+            if file.things != things { things = file.things }
+            if file.gone != gone { gone = file.gone }
+            problem = nil; readOnly = false
+            if firstLoad || changed { onSeaChanged() }
+        } catch { problem = "Couldn't read \(store.url.path). Fix or move it; Submarine won't write over it."; readOnly = true }
+    }
+
+    func markArrivalShown(_ id: UUID) {
+        guard var arrival = arrivals[id], !arrival.shown else { return }
+        arrival.shown = true
+        arrivals[id] = arrival
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            if self?.arrivals[id]?.shown == true { self?.arrivals.removeValue(forKey: id) }
+        }
+    }
+
+    /// Watch the sea's folder: agents and the command line write to the same file.
+    private func watch() {
+        try? FileManager.default.createDirectory(at: store.folder, withIntermediateDirectories: true)
+        let fd = open(store.folder.path, O_EVTONLY)
+        guard fd >= 0 else { return }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete], queue: .main)
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.reloadSoon?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    if let stamp = FileStamp.of(self.store.url), stamp == self.lastFileStamp { return }
+                    self.reload()
+                }
+                self.reloadSoon = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+            }
+        }
+        source.setCancelHandler { close(fd) }
+        source.resume()
+        watcher = source
+    }
+
+    /// Every change is a locked read-change-write of the shared file, so nothing an agent just wrote is lost.
+    private func apply(_ body: (inout SeaFile) -> Void, notify: Bool = true) {
+        guard !readOnly else { return }
+        writeSoon?.cancel()
+        writeSoon = nil
+        let patches = pendingPatches
+        pendingPatches.removeAll()
+        do {
+            let known = Set(things.map(\.id))
+            let out = try store.transactStamped { file in
+                for (id, patch) in patches {
+                    file.update(id) { patch.apply(to: &$0) }
+                }
+                body(&file)
+            }
+            lastFileStamp = out.stamp
+            if hasLoadedOnce {
+                for t in out.file.things where !known.contains(t.id) && arrivals[t.id] == nil {
+                    arrivals[t.id] = Arrival(external: true)
+                }
+            }
+            things = out.file.things; gone = out.file.gone; problem = nil
+            if notify { onSeaChanged() }
+        } catch {
+            if !patches.isEmpty { pendingPatches = patches }
+            problem = "Couldn't save to \(store.url.path)"
+        }
+    }
+
+    func flushPendingWrites() {
+        writeSoon?.cancel()
+        writeSoon = nil
+        guard !pendingPatches.isEmpty else { return }
+        apply { _ in }
+    }
+
+    func openCapture() { selectedID = nil; captureOpen = true }
+
+    // SwiftUI, the popup panel, and the SpriteKit view can each receive Escape.
+    @discardableResult func escapeCapture() -> Bool {
+        guard captureOpen else { return false }
+        if captureCalendarOpen {
+            withAnimation(.spring(response: 0.24)) { captureCalendarOpen = false }
+        } else {
+            withAnimation(.spring(response: 0.3)) { captureOpen = false }
+        }
+        return true
+    }
+
+    func triggerSonarPing() { sonarPingSeq &+= 1 }
+
+    /// Set when the popup asks the full window to glide to an item and highlight it (read by the window's sea).
+    @Published var revealID: UUID?
+    /// A double-click in the popup: open the full window on this buoy or creature, selected.
+    func openInWindow(_ id: UUID) {
+        guard let thing = things.first(where: { $0.id == id }) else { return }
+        captureOpen = false
+        previewDaysOffset = 0; previewScrubbing = false
+        let q = sonarQuery.trimmingCharacters(in: .whitespaces)
+        if !q.isEmpty && !thing.title.localizedCaseInsensitiveContains(q) && !thing.notes.localizedCaseInsensitiveContains(q) { sonarQuery = "" }
+        windowTab = .sea
+        selectedID = id
+        revealID = id
+        openWindow()
+    }
+    /// Development aid only (see -HoldCapture): text the hatch starts with.
+    var heldCaptureText: String?
+
+    func add(_ thing: Thing) {
+        arrivals[thing.id] = Arrival(external: false)
+        apply { $0.add(thing) }
+    }
+
+    func update(_ id: UUID, _ change: (inout Thing) -> Void) {
+        guard let current = things.first(where: { $0.id == id }) else { return }
+        var copy = current; change(&copy)
+        guard copy != current else { return }
+        apply { $0.update(id, change) }
+    }
+
+    /// Update in-memory state immediately for typing/fader dragging, debouncing the disk write.
+    func updateDebounced(_ id: UUID, _ change: (inout Thing) -> Void) {
+        guard let idx = things.firstIndex(where: { $0.id == id }) else { return }
+        let current = things[idx]
+        var copy = current; change(&copy)
+        guard copy != current else { return }
+        pendingPatches[id, default: PendingPatch()].recordDiff(from: current, to: copy)
+        things[idx] = copy
+        writeSoon?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.flushPendingWrites() }
+        writeSoon = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+    }
+
+    func remove(_ id: UUID, how: Gone.How) {
+        guard let thing = things.first(where: { $0.id == id }) else { return }
+        lastGone = LastGone(thing: thing, how: how)
+        if selectedID == id { selectedID = nil }
+        apply { $0.remove(id, how: how) }
+        if how == .settled { NotificationCenter.default.post(name: Tips.didSettle, object: nil) }
+        clearGone?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.lastGone = nil }
+        clearGone = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: work)
+    }
+
+    func undo() {
+        guard let last = lastGone else { return }
+        lastGone = nil
+        restore(last.thing.id)
+    }
+
+    /// From Recently settled: it comes back on the surface, released by the submarine.
+    func restore(_ id: UUID) {
+        arrivals[id] = Arrival(external: false)
+        apply { $0.restore(id) }
+    }
+
+    func deleteForever(_ id: UUID) { apply { $0.deleteForever(id) } }
+    func emptyRecentlySettled() { apply { $0.gone.removeAll() } }
+
+    /// Calendar bookkeeping: remember which event mirrors which thing ("" clears) and forget removed gone event IDs.
+    /// Does not fire onSeaChanged so calendar sync never triggers itself.
+    func recordCalendarEvents(_ ids: [UUID: String], clearedGone: Set<UUID> = []) {
+        apply({ file in
+            for (id, event) in ids { file.update(id) { $0.calendarEventID = event.isEmpty ? nil : event } }
+            for i in file.gone.indices where clearedGone.contains(file.gone[i].id) {
+                file.gone[i].thing.calendarEventID = nil
+            }
+        }, notify: false)
+    }
+
+    /// Settle from a button: the visible sea plays the bird; with no sea on screen it just goes.
+    func requestSettle(_ id: UUID) {
+        if !pendingSettles.contains(id) { pendingSettles.append(id) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self, let idx = self.pendingSettles.firstIndex(of: id) else { return }
+            self.pendingSettles.remove(at: idx)
+            self.remove(id, how: .settled)
+        }
+    }
+
+    /// Let drift from a button: the visible sea plays the drift-out animation; with no sea on screen it just goes.
+    func requestDrift(_ id: UUID) {
+        if !pendingDrifts.contains(id) { pendingDrifts.append(id) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self, let idx = self.pendingDrifts.firstIndex(of: id) else { return }
+            self.pendingDrifts.remove(at: idx)
+            self.remove(id, how: .drifted)
+        }
+    }
+}
+
+// MARK: - The sea view (SpriteKit inside SwiftUI)
+
+struct SeaSpriteView: NSViewRepresentable {
+    let mode: SeaScene.Mode
+    @ObservedObject var model: SeaModel
+    var paused: Bool = false
+    var hidden: Bool = false
+
+    func makeNSView(context: Context) -> SeaView {
+        let view = SeaView()
+        view.ignoresSiblingOrder = true
+        view.preferredFramesPerSecond = 60
+        view.allowsTransparency = false
+        view.isPaused = paused
+        view.isHidden = hidden
+        let size = mode == .popup ? CGSize(width: 360, height: 420) : CGSize(width: 600, height: 560)
+        view.presentScene(SeaScene(mode: mode, model: model, size: size))
+        return view
+    }
+    func updateNSView(_ view: SeaView, context: Context) {
+        if view.isPaused != paused { view.isPaused = paused }
+        if view.isHidden != hidden { view.isHidden = hidden }
+    }
+}
+
+// MARK: - Palette and small instruments
+
+enum Ink {
+    static let sidebar = Color(red: 0.036, green: 0.078, blue: 0.118)            // #09141E deep hull navy
+    static let sidebarDeep = Color(red: 0.024, green: 0.056, blue: 0.090)        // subtle keel depth gradient
+    static let hull = Color(red: 0.050, green: 0.102, blue: 0.148)               // #0D1A26 deep hull navy
+    static let hullDeep = Color(red: 0.034, green: 0.074, blue: 0.114)
+    static let glass = Color(red: 0.036, green: 0.080, blue: 0.120).opacity(0.96)
+    static let teal = Color(red: 0.361, green: 0.722, blue: 0.698)               // #5CB8B2 sea-glass teal
+    static let brass = Color(red: 0.910, green: 0.702, blue: 0.302)              // #E8B34D warm hull brass
+    static let bloom = Color(red: 0.73, green: 0.58, blue: 0.97)
+    static let seafoam = Color(red: 0.42, green: 0.83, blue: 0.72)
+    static let coral = Color(red: 0.88, green: 0.36, blue: 0.24)                 // maritime buoy signal vermilion
+    static let deepIndigo = Color(red: 0.045, green: 0.075, blue: 0.195)         // Still Deep midnight indigo
+    static let ivory = Color(red: 0.975, green: 0.953, blue: 0.902)
+    static let hairline = Color(red: 1.0, green: 0.957, blue: 0.878).opacity(0.11)
+    static let specularRim = Color(red: 1.0, green: 0.965, blue: 0.895).opacity(0.18)
+    static let card = Color(red: 1.0, green: 0.957, blue: 0.878).opacity(0.045)
+    static let inset = Color(red: 0.018, green: 0.046, blue: 0.078).opacity(0.60)
+    static let dim = Color(red: 0.96, green: 0.93, blue: 0.88).opacity(0.62)
+    static let buttonText = Color(red: 0.04, green: 0.08, blue: 0.12)
+
+    static let sidebarFill = LinearGradient(colors: [sidebar, sidebarDeep], startPoint: .top, endPoint: .bottom)
+    static let hullFill = LinearGradient(colors: [hull, hullDeep], startPoint: .top, endPoint: .bottom)
+
+    static func rounded(_ size: CGFloat, _ weight: Font.Weight = .medium) -> Font {
+        .system(size: size, weight: weight, design: .rounded)
+    }
+    static func mono(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
+        .system(size: size, weight: weight, design: .monospaced)
+    }
+    static func sourceColor(_ source: String) -> Color {
+        let s = source.lowercased()
+        if s.contains("claude") { return Color(red: 0.85, green: 0.43, blue: 0.31) }   // warm terracotta
+        if s.contains("codex") { return seafoam }                                    // seafoam
+        return brass                                                                 // command line / default
+    }
+}
+
+/// Tiny custom tapered buoy and bioluminescent creature marks matching `Emblem` and the sea artwork.
+struct KindMark: View {
+    let kind: Kind
+    let color: Color
+    var body: some View {
+        Canvas { ctx, size in
+            let w = size.width, h = size.height
+            let cx = w / 2
+            if kind == .task {
+                // Tapered maritime spar/bell buoy silhouette
+                var mast = Path()
+                mast.move(to: CGPoint(x: cx - 1.5, y: h * 0.46))
+                mast.addLine(to: CGPoint(x: cx - 0.85, y: h * 0.18))
+                mast.addLine(to: CGPoint(x: cx + 0.85, y: h * 0.18))
+                mast.addLine(to: CGPoint(x: cx + 1.5, y: h * 0.46))
+                ctx.stroke(mast, with: .color(color), lineWidth: 1.0)
+                // Top brass lantern finial
+                ctx.fill(Path(ellipseIn: CGRect(x: cx - 1.35, y: h * 0.04, width: 2.7, height: 2.3)), with: .color(color))
+                // Tapered chamfered float hull
+                var hull = Path()
+                hull.move(to: CGPoint(x: cx - 2.6, y: h * 0.46))
+                hull.addLine(to: CGPoint(x: cx + 2.6, y: h * 0.46))
+                hull.addLine(to: CGPoint(x: cx + 3.9, y: h * 0.72))
+                hull.addLine(to: CGPoint(x: cx + 2.3, y: h * 0.92))
+                hull.addLine(to: CGPoint(x: cx - 2.3, y: h * 0.92))
+                hull.addLine(to: CGPoint(x: cx - 3.9, y: h * 0.72))
+                hull.closeSubpath()
+                ctx.fill(hull, with: .color(color.opacity(0.24)))
+                ctx.stroke(hull, with: .color(color), lineWidth: 1.1)
+                // Horizontal maritime signal band
+                var band = Path()
+                band.move(to: CGPoint(x: cx - 3.3, y: h * 0.69))
+                band.addLine(to: CGPoint(x: cx + 3.3, y: h * 0.69))
+                ctx.stroke(band, with: .color(color), lineWidth: 1.3)
+            } else {
+                // Bioluminescent sea-angel creature mark
+                var body = Path()
+                body.move(to: CGPoint(x: cx, y: h * 0.08))
+                body.addQuadCurve(to: CGPoint(x: cx + 2.4, y: h * 0.46), control: CGPoint(x: cx + 2.5, y: h * 0.18))
+                body.addQuadCurve(to: CGPoint(x: cx, y: h * 0.92), control: CGPoint(x: cx + 1.9, y: h * 0.78))
+                body.addQuadCurve(to: CGPoint(x: cx - 2.4, y: h * 0.46), control: CGPoint(x: cx - 1.9, y: h * 0.78))
+                body.addQuadCurve(to: CGPoint(x: cx, y: h * 0.08), control: CGPoint(x: cx - 2.5, y: h * 0.18))
+                body.closeSubpath()
+                ctx.fill(body, with: .color(color))
+                // Translucent side wings
+                var wingL = Path()
+                wingL.move(to: CGPoint(x: cx - 1.6, y: h * 0.36))
+                wingL.addQuadCurve(to: CGPoint(x: cx - 4.7, y: h * 0.56), control: CGPoint(x: cx - 4.4, y: h * 0.24))
+                wingL.addQuadCurve(to: CGPoint(x: cx - 1.5, y: h * 0.62), control: CGPoint(x: cx - 3.6, y: h * 0.68))
+                wingL.closeSubpath()
+                ctx.fill(wingL, with: .color(color.opacity(0.68)))
+                var wingR = Path()
+                wingR.move(to: CGPoint(x: cx + 1.6, y: h * 0.36))
+                wingR.addQuadCurve(to: CGPoint(x: cx + 4.7, y: h * 0.56), control: CGPoint(x: cx + 4.4, y: h * 0.24))
+                wingR.addQuadCurve(to: CGPoint(x: cx + 1.5, y: h * 0.62), control: CGPoint(x: cx + 3.6, y: h * 0.68))
+                wingR.closeSubpath()
+                ctx.fill(wingR, with: .color(color.opacity(0.68)))
+            }
+        }
+        .frame(width: 11, height: 11)
+    }
+}
+
+/// Task | Idea as a warm two-position switch. Outer radius 8 = inner 6 + padding 2,
+/// matching CapturePanel's corner controls (8 + padding 8 = 16).
+struct KindRocker: View {
+    @Binding var kind: Kind
+    var explain = false
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(Kind.allCases) { k in
+                let active = kind == k
+                Button { withAnimation(.spring(response: 0.25, dampingFraction: 0.7)) { kind = k } } label: {
+                    HStack(spacing: 4) {
+                        KindMark(kind: k, color: active ? Ink.buttonText : Ink.dim)
+                        Text(k.label).font(Ink.rounded(11, .semibold)).lineLimit(1).fixedSize()
+                    }
+                    .padding(.horizontal, 7).frame(height: 22)
+                    .foregroundStyle(active ? Ink.buttonText : Ink.dim)
+                    .background(active ? AnyShapeStyle(k == .task ? Ink.brass : Ink.bloom) : AnyShapeStyle(Color.clear), in: RoundedRectangle(cornerRadius: 6))
+                }.buttonStyle(.plain)
+            }
+        }
+        .padding(2).background(Ink.card, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Ink.hairline))
+        .modifier(KindRockerHelp(explain: explain))
+    }
+}
+
+private struct KindRockerHelp: ViewModifier {
+    let explain: Bool
+    func body(content: Content) -> some View {
+        if explain {
+            content.hint("Tasks are things to do. Creatures are ideas.")
+        } else {
+            content.help("Tab switches")
+        }
+    }
+}
+
+/// A small explanation that appears just below something after a brief hover, in the sea's own style. Quicker and
+/// easier to read than a system tooltip, for the words that name a state (Float, Still Deep, Buoyancy…).
+/// The hovered view only reports where it is; the window draws the bubble once, on top of everything (see
+/// `HintLayer`), so nothing later in a stack can cover it and no scroll view can clip it.
+struct HintModifier: ViewModifier {
+    let text: String
+    @State private var hovering = false
+    @State private var shown = false
+    @State private var generation = 0
+    func body(content: Content) -> some View {
+        content
+            .onHover { inside in
+                hovering = inside
+                generation += 1
+                if inside {
+                    let mine = generation   // a quick leave and return cancels the earlier wait
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        if hovering && generation == mine { withAnimation(.easeOut(duration: 0.14)) { shown = true } }
+                    }
+                } else if shown {
+                    withAnimation(.easeIn(duration: 0.1)) { shown = false }
+                }
+            }
+            .simultaneousGesture(TapGesture().onEnded { if shown { shown = false } })   // clicking answers the question
+            .onDisappear { hovering = false; shown = false }
+            .anchorPreference(key: HintKey.self, value: .bounds) { shown ? [HintKey.Item(text: text, bounds: $0)] : [] }
+            .accessibilityHint(text)
+    }
+}
+
+struct HintKey: PreferenceKey {
+    struct Item { let text: String; let bounds: Anchor<CGRect> }
+    static let defaultValue: [Item] = []
+    static func reduce(value: inout [Item], nextValue: () -> [Item]) { value += nextValue() }
+}
+
+/// Draws the hovered hint, if any, just below its view (or above it near the bottom), kept inside the window.
+struct HintLayer: ViewModifier {
+    private let width: CGFloat = 190
+    func body(content: Content) -> some View {
+        content.overlayPreferenceValue(HintKey.self) { items in
+            GeometryReader { box in
+                if let item = items.last {
+                    let r = box[item.bounds]
+                    let bubbleW = width + 20
+                    let x = min(max(8, r.minX), box.size.width - bubbleW - 8)
+                    let below = r.maxY + 70 < box.size.height
+                    Text(item.text)
+                        .font(Ink.rounded(11, .medium)).foregroundStyle(Ink.ivory)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(width: width, alignment: .leading)
+                        .padding(.horizontal, 10).padding(.vertical, 8)
+                        .background(Ink.glass, in: RoundedRectangle(cornerRadius: 9))
+                        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Ink.brass.opacity(0.28), lineWidth: 0.8))
+                        .shadow(color: .black.opacity(0.4), radius: 10, y: 4)
+                        .frame(width: bubbleW, height: below ? nil : max(0, r.minY - 6), alignment: .bottomLeading)
+                        .offset(x: x, y: below ? r.maxY + 6 : 0)
+                        .transition(.opacity)
+                        .allowsHitTesting(false)
+                }
+            }
+        }
+    }
+}
+
+extension View {
+    func hint(_ text: String) -> some View { modifier(HintModifier(text: text)) }
+}
+
+/// Buoyancy: one continuous control, the sea laid on its side. The left quarter is the Still Deep (no return date), then up to the right
+/// the shallows (back tomorrow), and past the waterline notch is the surface (now). No numbers: the depth gauge
+/// beside it says when. The thumb is a little float that swells as buoyancy rises.
+struct BuoyancyFader: View {
+    @Binding var buoyancy: Double
+    @Binding var surfaced: Bool
+    var width: CGFloat = 132
+    var allowSink: Bool = true
+    var hasDeadline: Bool = false
+    /// Ideas get one more step just above the Still Deep: the Floater band.
+    var showFloater: Bool = false
+    private let waterShare: CGFloat = 0.80
+    @State private var dragBand: Int? = nil
+    /// For a creature with no date, the deep end of the track is two real sections you can aim at: the Still Deep,
+    /// then the Floaters, each given its own share of the track. Everything else maps buoyancy straight along it.
+    private var sections: Bool { showFloater && !hasDeadline }
+    private static let stillEnd = 0.15, floaterEnd = 0.32
+    private func track(_ b: Double) -> Double {
+        guard sections else { return b }
+        let f = Sea.floaterBuoyancy, t = Sea.thermoclineBuoyancy
+        if b <= f { return b / f * Self.stillEnd }
+        if b <= t { return Self.stillEnd + (b - f) / (t - f) * (Self.floaterEnd - Self.stillEnd) }
+        return Self.floaterEnd + (b - t) / (1 - t) * (1 - Self.floaterEnd)
+    }
+    private func buoyancy(atTrack p: Double) -> Double {
+        guard sections else { return p }
+        let f = Sea.floaterBuoyancy, t = Sea.thermoclineBuoyancy
+        if p <= Self.stillEnd { return p / Self.stillEnd * f }
+        if p <= Self.floaterEnd { return f + 0.0001 + (p - Self.stillEnd) / (Self.floaterEnd - Self.stillEnd) * (t - f - 0.0001) }
+        return t + (p - Self.floaterEnd) / (1 - Self.floaterEnd) * (1 - t)
+    }
+    @State private var dragOnSurface: Bool? = nil
+    @State private var dragInStill: Bool? = nil
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width, water = w * waterShare, mid = geo.size.height / 2
+            let thermoX = 4 + CGFloat(track(Sea.thermoclineBuoyancy)) * (water - 8)
+            let inStill = !hasDeadline && !surfaced && buoyancy <= Sea.thermoclineBuoyancy
+            let inFloater = sections && inStill && buoyancy > Sea.floaterBuoyancy
+            let thumb: CGFloat = surfaced ? 14.5 : (9.5 + CGFloat(buoyancy) * 6.5)
+            let pocketCenter = water + (w - water) / 2 + 1.5
+            let x = surfaced ? pocketCenter : (4 + CGFloat(track(buoyancy)) * (water - 8))
+            ZStack(alignment: .topLeading) {
+                // Track: for undated items shows Still Deep indigo (0..0.25) -> thermocline -> Rising Water teal;
+                // for dated items shows smooth lead-time gradient without a timeless threshold.
+                Capsule()
+                    .fill(LinearGradient(stops: hasDeadline ? [
+                        .init(color: Color(red: 0.045, green: 0.145, blue: 0.275), location: 0.0),
+                        .init(color: Color(red: 0.085, green: 0.345, blue: 0.465), location: 0.55),
+                        .init(color: Ink.teal, location: 1.0)
+                    ] : sections ? [
+                        // Still Deep indigo | Floater violet | thermocline | rising water
+                        .init(color: Color(red: 0.020, green: 0.036, blue: 0.115), location: 0.0),
+                        .init(color: Ink.deepIndigo, location: Self.stillEnd - 0.01),
+                        .init(color: Color(red: 0.120, green: 0.085, blue: 0.250), location: Self.stillEnd + 0.01),   // as deep as its neighbours,
+                        .init(color: Color(red: 0.175, green: 0.120, blue: 0.335), location: Self.floaterEnd - 0.012), // just violet instead of blue
+                        .init(color: Color(red: 0.055, green: 0.215, blue: 0.355), location: Self.floaterEnd + 0.03),
+                        .init(color: Color(red: 0.105, green: 0.405, blue: 0.515), location: 0.72),
+                        .init(color: Ink.teal, location: 1.0)
+                    ] : [
+                        .init(color: Color(red: 0.020, green: 0.036, blue: 0.115), location: 0.0),
+                        .init(color: Ink.deepIndigo, location: Sea.thermoclineBuoyancy - 0.015),
+                        .init(color: Color(red: 0.055, green: 0.215, blue: 0.355), location: Sea.thermoclineBuoyancy + 0.04),
+                        .init(color: Color(red: 0.105, green: 0.405, blue: 0.515), location: 0.68),
+                        .init(color: Ink.teal, location: 1.0)
+                    ], startPoint: .leading, endPoint: .trailing))
+                    .overlay(Capsule().strokeBorder(LinearGradient(colors: [Color.black.opacity(0.38), Ink.hairline], startPoint: .top, endPoint: .bottom), lineWidth: 0.9))
+                    .frame(width: water, height: 7).offset(y: mid - 3.5)
+
+                // Where the Still Deep ends and the Floaters begin (undated ideas only)
+                if sections {
+                    let floatX = 4 + CGFloat(track(Sea.floaterBuoyancy)) * (water - 8)
+                    RoundedRectangle(cornerRadius: 0.5)
+                        .fill(Ink.bloom.opacity(inFloater ? 0.85 : 0.5))
+                        .frame(width: 1.3, height: 11)
+                        .offset(x: floatX - 0.65, y: mid - 5.5)
+                }
+                // Engraved Thermocline tick at buoyancy = 0.25 (undated items only)
+                if !hasDeadline {
+                    RoundedRectangle(cornerRadius: 0.5)
+                        .fill(Ink.brass.opacity(inStill ? 0.78 : 0.46))
+                        .frame(width: 1.3, height: 11)
+                        .offset(x: thermoX - 0.65, y: mid - 5.5)
+                }
+
+                // Waterline brass divider
+                RoundedRectangle(cornerRadius: 0.8)
+                    .fill(LinearGradient(colors: [Ink.ivory.opacity(0.92), Ink.brass], startPoint: .top, endPoint: .bottom))
+                    .frame(width: 1.8, height: 15)
+                    .shadow(color: Ink.brass.opacity(surfaced ? 0.55 : 0.18), radius: 2)
+                    .offset(x: water + 1, y: mid - 7.5)
+
+                // Surface pocket (subtle resting sun icon when submerged; docked beacon thumb sits cleanly here when surfaced)
+                Image(systemName: "sun.max.fill").font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(Ink.brass.opacity(surfaced ? 0.24 : 0.48))
+                    .frame(width: w - water - 3, height: geo.size.height)
+                    .offset(x: water + 3)
+
+                // Tactile float thumb (always visible; docks smoothly onto the surface pocket with warm brass/vermilion rim)
+                ZStack {
+                    Circle()
+                        .fill(RadialGradient(
+                            colors: surfaced
+                                ? [Ink.ivory, Ink.brass]
+                                : (inFloater
+                                    ? [Color(red: 0.80, green: 0.76, blue: 0.96), Color(red: 0.36, green: 0.29, blue: 0.62)]
+                                    : inStill
+                                    ? [Color(red: 0.76, green: 0.86, blue: 0.98), Color(red: 0.26, green: 0.44, blue: 0.68)]
+                                    : [Ink.ivory, Ink.teal]),
+                            center: UnitPoint(x: 0.65, y: 0.30),
+                            startRadius: 0,
+                            endRadius: thumb * 0.75
+                        ))
+                        .overlay(
+                            Ellipse()
+                                .stroke(surfaced ? Ink.coral.opacity(0.88) : Color(red: 0.10, green: 0.30, blue: 0.40).opacity(0.68), lineWidth: 1.25)
+                                .frame(height: thumb * 0.28)
+                        )
+                        .overlay(Circle().stroke(Ink.ivory.opacity(surfaced ? 0.75 : 0.48), lineWidth: 0.8))
+                        .shadow(color: (surfaced ? Ink.brass : Ink.teal).opacity(surfaced ? 0.62 : 0.50), radius: surfaced ? 4.5 : 3.2)
+                    if surfaced {
+                        Circle()
+                            .fill(Ink.ivory)
+                            .frame(width: 3.2, height: 3.2)
+                            .offset(y: -thumb * 0.22)
+                    }
+                }
+                .frame(width: thumb, height: thumb)
+                .offset(x: x - thumb / 2, y: mid - thumb / 2)
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { v in
+                        let prevUp = dragOnSurface ?? surfaced
+                        let up = !allowSink || v.location.x > water + 3
+                        dragOnSurface = up
+                        if up != prevUp {
+                            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+                            surfaced = up
+                        }
+                        if !up {
+                            let nextB = buoyancy(atTrack: Double(min(1, max(0, (v.location.x - 4) / (water - 8)))))
+                            if !hasDeadline {
+                                let prevStill = dragInStill ?? (!prevUp && buoyancy <= Sea.thermoclineBuoyancy)
+                                let nowStill = nextB <= Sea.thermoclineBuoyancy
+                                if prevStill != nowStill {
+                                    NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+                                }
+                                dragInStill = nowStill
+                                if showFloater {
+                                    let band = nextB > Sea.floaterBuoyancy ? 1 : 0
+                                    if let prev = dragBand, prev != band, nowStill {
+                                        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+                                    }
+                                    dragBand = band
+                                }
+                            }
+                            buoyancy = nextB
+                        } else {
+                            dragInStill = false
+                            dragBand = nil
+                        }
+                    }
+                    .onEnded { _ in dragOnSurface = nil; dragInStill = nil; dragBand = nil }
+            )
+            .animation(.spring(response: 0.22, dampingFraction: 0.74), value: surfaced)
+            .animation(.spring(response: 0.22, dampingFraction: 0.74), value: sections)
+        }
+        .frame(width: width, height: 22)
+        .help(!allowSink
+              ? "Due now, so it stays up."
+              : (hasDeadline
+                 ? "Further right surfaces earlier."
+                 : (showFloater
+                    ? "Far left: the Still Deep. Violet: curious floaters. Past the brass tick it comes back, sooner further right."
+                    : "Left of the brass tick: the Still Deep. Further right comes back sooner.")))
+    }
+}
+
+/// A soft nautical button with a warm 1px top highlight and gentle press.
+struct BevelButtonStyle: ButtonStyle {
+    var tint: Color = Ink.teal
+    var enabled = true
+    var height: CGFloat = 30
+    var capsule = false
+    func makeBody(configuration: Configuration) -> some View {
+        let pressed = configuration.isPressed && enabled
+        let corner: CGFloat = capsule ? height / 2 : 8
+        configuration.label
+            .font(Ink.rounded(12, .semibold))
+            .foregroundStyle(enabled ? Ink.buttonText : Ink.dim)
+            .padding(.horizontal, 12).frame(height: height)
+            .background(
+                RoundedRectangle(cornerRadius: corner)
+                    .fill(enabled ? tint : Ink.card)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: corner)
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [
+                                        Ink.ivory.opacity(enabled ? 0.42 : 0.12),
+                                        Color.clear,
+                                        Color.black.opacity(enabled ? 0.12 : 0)
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 1
+                            )
+                    )
+                    .shadow(color: .black.opacity(enabled ? (pressed ? 0.16 : 0.32) : 0),
+                            radius: pressed ? 1.5 : 4,
+                            y: pressed ? 0.5 : 2)
+            )
+            .scaleEffect(pressed ? 0.98 : 1)
+            .offset(y: pressed ? 1.5 : 0)
+            .animation(.spring(response: 0.18, dampingFraction: 0.78), value: pressed)
+    }
+}
+
+// MARK: - The capture panel that rises out of the submarine's hatch
+
+struct CapturePanel: View {
+    /// Concentric corners: each corner's outer radius = its corner control's radius + panel padding
+    /// (8 + 8 = 16 for the rounded controls; 16 + 8 = 24 around the 32pt circular bathometer gauge).
+    private static let panelPadding: CGFloat = 8
+    private static let controlRadius: CGFloat = 8
+    private static let outerRadius: CGFloat = controlRadius + panelPadding
+    private static let gaugeDiameter: CGFloat = 32
+    private static let gaugeOuterRadius: CGFloat = gaugeDiameter / 2 + panelPadding
+    private static let trayPadding: CGFloat = 4
+    fileprivate static let chipRadius: CGFloat = controlRadius - trayPadding
+    private static var panelShape: UnevenRoundedRectangle {
+        UnevenRoundedRectangle(
+            topLeadingRadius: outerRadius,
+            bottomLeadingRadius: gaugeOuterRadius,
+            bottomTrailingRadius: outerRadius,
+            topTrailingRadius: outerRadius,
+            style: .circular
+        )
+    }
+
+    @ObservedObject var model: SeaModel
+    @State private var text = ""
+    @State private var kind: Kind = .task
+    @State private var buoyancy = 0.6
+    @State private var keepUp = true          // a plain task lands on the surface; ideas and dated tasks sink
+    @State private var touched = false        // once the person moves the fader, defaults stop changing under them
+    @State private var due: Date?
+    @State private var earlyDays: Int?
+    @State private var showWeather = false
+    @State private var calendarMonth = Date()
+    @State private var dateText = ""
+    @State private var dateBad = false
+    @FocusState private var focused: Bool
+    @FocusState private var dateFocused: Bool
+    /// Parsed once per edit, not on every property read (parsing builds dates).
+    @State private var parsed = Capture.parse("")
+    /// One identity for the draft while it's being typed, so it only counts as changed when something real changes.
+    @State private var draftID = UUID()
+    @State private var draftStamp = Date()
+    private var showCalendar: Bool {
+        get { model.captureCalendarOpen }
+        nonmutating set { model.captureCalendarOpen = newValue }
+    }
+    private var effectiveKind: Kind { parsed.kind ?? kind }
+    private var effectiveDue: Date? { parsed.due ?? due }
+    private var effectivePinned: Bool { keepUp || parsed.pinned }
+    private var thing: Thing {
+        var t = Thing(title: parsed.title.isEmpty ? "…" : parsed.title)
+        t.id = draftID; t.sunkAt = draftStamp; t.created = draftStamp; t.updated = draftStamp
+        t.kind = effectiveKind; t.buoyancy = buoyancy; t.pinned = effectivePinned
+        t.due = effectiveDue; t.earlyDays = earlyDays
+        return t
+    }
+    private var up: Bool { Sea.isUp(thing) }
+    private var canDrop: Bool { !parsed.title.trimmingCharacters(in: .whitespaces).isEmpty }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            if showWeather { weatherTray.transition(.move(edge: .bottom).combined(with: .opacity)) }
+            HStack(spacing: 7) {
+                KindRocker(kind: Binding(get: { effectiveKind }, set: { setKind($0) }))
+                BuoyancyFader(buoyancy: Binding(get: { buoyancy }, set: { buoyancy = $0; touched = true }),
+                              surfaced: Binding(get: { up }, set: { setSurfaced($0) }),
+                              width: 104,
+                              allowSink: Sea.canSink(thing),
+                              hasDeadline: effectiveDue != nil,
+                              showFloater: effectiveKind == .idea)
+                Spacer(minLength: 0)
+                toggle(effectiveDue == nil ? "calendar" : "calendar.badge.clock", on: effectiveDue != nil, help: "Due date") {
+                    withAnimation(.spring(response: 0.25)) {
+                        showWeather.toggle()
+                        if !showWeather { showCalendar = false }
+                    }
+                }
+            }
+            HStack(spacing: 7) {
+                gauge
+                ZStack(alignment: .leading) {
+                    if text.isEmpty {
+                        Text("Drop a task or creature…")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(Ink.dim.opacity(0.8))
+                            .padding(.horizontal, 10)
+                            .allowsHitTesting(false)
+                    }
+                    TextField("", text: $text)
+                        .accessibilityLabel("Drop a task or creature")
+                        .textFieldStyle(.plain).font(.system(size: 14, weight: .medium)).foregroundStyle(Ink.ivory)
+                        .focused($focused)
+                        .padding(.horizontal, 10).frame(height: 32)
+                        .onSubmit(drop)
+                        .onKeyPress(.tab) { setKind(effectiveKind == .task ? .idea : .task); return .handled }
+                        .onKeyPress(.escape, action: handleEscapeKey)
+                        .onKeyPress(.upArrow) { step(up: true); return .handled }
+                        .onKeyPress(.downArrow) { step(up: false); return .handled }
+                }
+                .frame(height: 32)
+                .background(Ink.inset, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(focused ? Ink.brass.opacity(0.85) : Ink.hairline, lineWidth: focused ? 1.4 : 1).shadow(color: Ink.brass.opacity(focused ? 0.32 : 0), radius: 4))
+                Button(up ? "Float" : "Sink", action: drop)
+                    .buttonStyle(BevelButtonStyle(tint: up ? Ink.brass : Ink.teal, enabled: canDrop, height: 32))
+                    .disabled(!canDrop)
+            }
+        }
+        .padding(Self.panelPadding)
+        .frame(width: 318)
+        .background(
+            Self.panelShape
+                .fill(Ink.glass)
+                .overlay(
+                    Self.panelShape
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [Ink.brass.opacity(0.50), Ink.brass.opacity(0.24), Ink.hairline],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 1
+                        )
+                )
+                .overlay(
+                    Self.panelShape
+                        .inset(by: 1.2)
+                        .strokeBorder(Ink.ivory.opacity(0.08), lineWidth: 0.6)
+                )
+        )
+        .overlay(alignment: .bottom) {
+            // Subtle brass hatch-lip collar visually tethering the capture box to the submarine's open hatch
+            Capsule()
+                .fill(LinearGradient(colors: [Ink.brass.opacity(0.72), Ink.brass.opacity(0.32)], startPoint: .top, endPoint: .bottom))
+                .frame(width: 28, height: 3)
+                .offset(y: 2)
+                .allowsHitTesting(false)
+        }
+        .shadow(color: .black.opacity(0.50), radius: 16, y: 8)
+        .onAppear {
+            if let held = model.heldCaptureText { text = held; parsed = Capture.parse(held) }
+            let d = UserDefaults.standard
+            let dueDays = d.integer(forKey: "HoldCaptureDueDays")
+            if dueDays > 0 {
+                due = Calendar.current.date(byAdding: .day, value: dueDays, to: .now).map { Sea.deadline(on: $0) }
+                if let due { calendarMonth = due }
+                keepUp = false
+                showWeather = true
+            } else if d.bool(forKey: "HoldCaptureWeather") {
+                showWeather = true
+            }
+            if d.bool(forKey: "HoldCaptureCalendar") {
+                showWeather = true
+                showCalendar = true
+            }
+            if d.bool(forKey: "HoldCaptureCreature") { kind = .idea; applyDefaults() }
+            focused = !d.bool(forKey: "HoldCaptureNoFocus")
+            // The click on the submarine is still being handled when the hatch appears, and the sea keeps focus
+            // through it. Ask again once it's done, so typing goes straight into the hatch.
+            if focused {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { focused = true }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { if !dateFocused { focused = true } }
+            }
+            draftStamp = .now
+            publish()
+        }
+        .onChange(of: text) { parsed = Capture.parse(text) }
+        .onChange(of: thing) { publish() }
+        .onChange(of: thing.kind) { applyDefaults() }
+        .onChange(of: thing.due != nil) { applyDefaults() }
+        .onKeyPress(.escape, action: handleEscapeKey)
+        .onExitCommand { model.escapeCapture() }
+    }
+
+    private func setKind(_ newKind: Kind) {
+        if let inlineKind = parsed.kind, inlineKind != newKind {
+            text = Capture.strippingKindToken(text)
+        }
+        kind = newKind
+    }
+
+    private func setDue(_ newDue: Date?) {
+        due = newDue
+        if parsed.due != nil {
+            text = Capture.strippingDueToken(text)
+        }
+    }
+
+    private func setSurfaced(_ newValue: Bool) {
+        if !newValue && parsed.pinned {
+            text = Capture.strippingPinnedToken(text)
+        }
+        keepUp = newValue
+        touched = true
+    }
+
+    private var gauge: some View {
+        let days = Sea.daysUntilUp(thing)
+        return Button { setSurfaced(!effectivePinned) } label: {
+            ZStack {
+                Circle().fill(Ink.inset)
+                // Delicate engraved maritime dial ticks around the bathometer rim
+                Canvas { ctx, size in
+                    let c = CGPoint(x: size.width / 2, y: size.height / 2)
+                    let rOuter = size.width / 2 - 0.5
+                    let rInner = rOuter - 2.2
+                    for i in 0..<8 {
+                        let a = Double(i) * .pi / 4.0
+                        var p = Path()
+                        p.move(to: CGPoint(x: c.x + cos(a) * rInner, y: c.y + sin(a) * rInner))
+                        p.addLine(to: CGPoint(x: c.x + cos(a) * rOuter, y: c.y + sin(a) * rOuter))
+                        ctx.stroke(p, with: .color(Ink.ivory.opacity(i % 2 == 0 ? 0.28 : 0.14)), lineWidth: 0.8)
+                    }
+                }
+                Circle().inset(by: 2.2).stroke(Ink.hairline, lineWidth: 2.6)
+                Circle().inset(by: 2.2).trim(from: 0, to: 1 - Sea.depth(days: days))
+                    .stroke(up ? Ink.brass : Ink.teal, style: StrokeStyle(lineWidth: 2.6, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                Text(Sea.isFloater(thing) && !up ? "Float" : Say.gauge(days)).font(Ink.mono(8.5, .medium)).foregroundStyle(Sea.isFloater(thing) && !up ? Ink.bloom : Ink.ivory)
+            }
+            .frame(width: Self.gaugeDiameter, height: Self.gaugeDiameter)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help(up ? "Lands on the surface. Click to sink it." : Sea.isFloater(thing) ? "A curious floater. It wanders up for a look around. Click to keep it on the surface." : days > 3650 ? "Rests in the Still Deep until you bring it up. Click to keep it on the surface." : "Comes back up \(Say.span(days)). Click to keep it on the surface.")
+    }
+
+    private var weatherTray: some View {
+        let parsedInput = Capture.date(from: dateText)
+        let matchedChip = effectiveDue.map { d in [1, 3, 7, 30].contains(Sea.calendarDays(from: .now, to: d)) } ?? false
+        let customDate = !dateFocused && !matchedChip ? effectiveDue : nil
+        let customConfirmed = parsedInput != nil || (dateText.isEmpty && customDate != nil)
+        return VStack(alignment: .leading, spacing: 5) {
+            if showCalendar {
+                CaptureCalendar(month: $calendarMonth, selected: effectiveDue) { picked in
+                    let target = Sea.deadline(on: picked)
+                    setDue(target)
+                    let calDays = Sea.calendarDays(from: .now, to: target)
+                    dateText = [1, 3, 7, 30].contains(calDays) ? "" : Say.shortDate(target)
+                    dateBad = false
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) { showCalendar = false }
+                    focused = true
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            HStack(spacing: 5) {
+                ForEach([(1, "1d"), (3, "3d"), (7, "1w"), (30, "1m")], id: \.0) { days, label in
+                    chip(label, on: effectiveDue.map { Sea.calendarDays(from: .now, to: $0) == days } ?? false) {
+                        let target = Calendar.current.date(byAdding: .day, value: days, to: .now).map { Sea.deadline(on: $0) }
+                        setDue(target)
+                        dateText = ""
+                        dateBad = false
+                        withAnimation(.spring(response: 0.24)) { showCalendar = false }
+                    }
+                }
+                HStack(spacing: 3) {
+                    ZStack(alignment: .leading) {
+                        if dateText.isEmpty {
+                            Text(customDate.map { Say.shortDate($0) } ?? "fri · dec 18")
+                                .font(Ink.rounded(11, .medium))
+                                .foregroundStyle(customDate != nil ? Ink.ivory : Ink.dim.opacity(0.8))
+                                .padding(.leading, 7)
+                                .allowsHitTesting(false)
+                        }
+                        TextField("", text: Binding(get: { dateText }, set: editDateText))
+                            .accessibilityLabel("Deadline date")
+                            .textFieldStyle(.plain).font(Ink.rounded(11, .medium)).foregroundStyle(Ink.ivory)
+                            .focused($dateFocused)
+                            .padding(.leading, 7).padding(.trailing, 2).frame(height: 22)
+                            .onSubmit {
+                                let trimmed = dateText.trimmingCharacters(in: .whitespaces)
+                                if let d = Capture.date(from: trimmed) {
+                                    setDue(d)
+                                    calendarMonth = max(.now, d)
+                                    let calDays = Sea.calendarDays(from: .now, to: d)
+                                    dateText = [1, 3, 7, 30].contains(calDays) ? "" : Say.shortDate(d)
+                                    dateBad = false
+                                    dateFocused = false
+                                    focused = true
+                                } else if !trimmed.isEmpty {
+                                    dateBad = true
+                                } else {
+                                    dateFocused = false
+                                    focused = true
+                                }
+                            }
+                            .onKeyPress(.escape, action: handleEscapeKey)
+                    }
+                    if customConfirmed {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundStyle(Ink.brass)
+                            .padding(.trailing, 5)
+                            .accessibilityLabel("Date recognized")
+                    } else if dateBad {
+                        Image(systemName: "exclamationmark")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundStyle(Ink.coral)
+                            .padding(.trailing, 5)
+                            .accessibilityLabel("Date not recognized")
+                    }
+                }
+                .frame(height: 22)
+                .background(Ink.inset, in: RoundedRectangle(cornerRadius: Self.chipRadius))
+                .overlay(RoundedRectangle(cornerRadius: Self.chipRadius).stroke(
+                    dateBad ? Ink.coral.opacity(0.75) : (customConfirmed ? Ink.brass.opacity(0.65) : Ink.hairline),
+                    lineWidth: (dateBad || customConfirmed) ? 1.1 : 0.9
+                ))
+                Button {
+                    let now = Date()
+                    calendarMonth = max(now, effectiveDue ?? now)
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) { showCalendar.toggle() }
+                } label: {
+                    Image(systemName: "calendar")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .frame(width: 22, height: 22)
+                        .foregroundStyle(showCalendar ? Ink.buttonText : Ink.ivory)
+                        .background(showCalendar ? Ink.brass : Ink.card, in: RoundedRectangle(cornerRadius: Self.chipRadius))
+                        .overlay(RoundedRectangle(cornerRadius: Self.chipRadius).stroke(showCalendar ? Color.clear : Ink.hairline))
+                }
+                .buttonStyle(.plain)
+                .help("Pick a date from a calendar")
+                if effectiveDue != nil {
+                    Button {
+                        setDue(nil); dateText = ""; dateBad = false
+                        withAnimation(.spring(response: 0.24)) { showCalendar = false }
+                    } label: {
+                        Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
+                    }
+                    .buttonStyle(.plain).foregroundStyle(Ink.dim)
+                }
+            }
+            if effectiveDue != nil {
+                HStack(spacing: 4) {
+                    Text("Surface").font(Ink.rounded(10.5, .semibold)).foregroundStyle(Ink.dim)
+                    chip("Auto · \(Sea.leadDays({ var t = thing; t.earlyDays = nil; return t }()))d", on: earlyDays == nil, accent: Ink.teal) { earlyDays = nil }
+                    ForEach([(0, "On the day"), (1, "1d"), (3, "3d"), (7, "1w")], id: \.0) { days, label in
+                        chip(label, on: earlyDays == days, accent: Ink.teal) { earlyDays = days }
+                    }
+                }
+            }
+        }
+        .padding(Self.trayPadding).frame(maxWidth: .infinity, alignment: .leading)
+        .background(Ink.inset, in: RoundedRectangle(cornerRadius: Self.controlRadius))
+        .overlay(RoundedRectangle(cornerRadius: Self.controlRadius).stroke(Ink.hairline))
+    }
+
+    private func editDateText(_ value: String) {
+        dateText = value
+        dateBad = false
+        let trimmed = value.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty {
+            setDue(nil)
+        } else if let date = Capture.date(from: trimmed) {
+            setDue(date)
+            calendarMonth = max(.now, date)
+        }
+    }
+
+    private func chip(_ label: String, on: Bool, accent: Color = Ink.brass, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label).font(Ink.rounded(10.5, .semibold)).lineLimit(1).fixedSize()
+                .padding(.horizontal, 6.5).frame(height: 22)
+                .foregroundStyle(on ? Ink.buttonText : Ink.ivory)
+                .background(on ? accent : Ink.card, in: RoundedRectangle(cornerRadius: Self.chipRadius))
+                .overlay(RoundedRectangle(cornerRadius: Self.chipRadius).stroke(on ? Color.clear : Ink.hairline))
+        }.buttonStyle(.plain)
+    }
+
+    private func toggle(_ symbol: String, on: Bool, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 11, weight: .semibold))
+                .frame(width: 26, height: 26)
+                .foregroundStyle(on ? Ink.buttonText : Ink.ivory)
+                .background(on ? Ink.brass : Ink.card, in: RoundedRectangle(cornerRadius: Self.controlRadius))
+                .overlay(RoundedRectangle(cornerRadius: Self.controlRadius).stroke(on ? Color.clear : Ink.hairline))
+        }.buttonStyle(.plain).help(help)
+    }
+
+    private func publish() { model.draft = canDrop ? thing : nil }
+
+    /// Until the person touches the fader: a plain task floats now, a creature drifts down to the Still Deep
+    /// (unless it has a date), and a dated task sinks until its lead time before the deadline.
+    private func applyDefaults() {
+        guard !touched else { return }
+        let k = parsed.kind ?? kind
+        let dated = (parsed.due ?? due) != nil
+        keepUp = k == .task && !dated
+        buoyancy = Sea.defaultBuoyancy(kind: k, dated: dated)
+    }
+
+    /// ↑ / ↓ step through natural stops: 1Y · 6M · 3M · 1M · 2W · 1W · 3D · 1D · NOW.
+    private func step(up: Bool) {
+        let current = effectivePinned ? 0 : Sea.riseDays(buoyancy: buoyancy)
+        let stops = Sea.stops
+        if up {
+            guard let next = stops.first(where: { $0 < current - 0.5 }) else { return }
+            if next == 0 { setSurfaced(true) } else { setSurfaced(false); buoyancy = Sea.buoyancy(riseDays: next) }
+        } else {
+            guard let next = stops.last(where: { $0 > current + 0.5 }) else { return }
+            setSurfaced(false); buoyancy = Sea.buoyancy(riseDays: next)
+        }
+    }
+
+    private func drop() {
+        guard canDrop else { return }
+        var t = thing
+        t.id = UUID(); t.sunkAt = .now; t.created = .now; t.updated = .now
+        draftID = UUID()
+        model.draft = nil
+        model.add(t)
+        text = ""; parsed = Capture.parse(""); due = nil; dateText = ""; dateBad = false; earlyDays = nil; showWeather = false; showCalendar = false; touched = false; applyDefaults()
+        withAnimation(.spring(response: 0.3)) { model.captureOpen = false }
+    }
+
+    private func handleEscapeKey() -> KeyPress.Result {
+        model.escapeCapture() ? .handled : .ignored
+    }
+}
+
+/// Compact inline month calendar for the hatch's deadline tray. Lives inside the panel so picking a date never
+/// steals focus from the non-activating menu bar popup.
+private struct CaptureCalendar: View {
+    @Binding var month: Date
+    var selected: Date?
+    var pick: (Date) -> Void
+    @State private var hoveredDay: Int?
+    private let cal = Calendar.current
+
+    private var monthStart: Date {
+        let comps = cal.dateComponents([.year, .month], from: month)
+        return cal.date(from: comps) ?? month
+    }
+
+    private var todayStart: Date { cal.startOfDay(for: Date()) }
+
+    private var canStepBack: Bool {
+        let currentStart = cal.date(from: cal.dateComponents([.year, .month], from: todayStart)) ?? todayStart
+        return monthStart > currentStart
+    }
+
+    private var monthTitle: String {
+        monthStart.formatted(.verbatim("\(month: .wide) \(year: .defaultDigits)", locale: .current,
+                                       timeZone: cal.timeZone, calendar: cal))
+    }
+
+    private var weekdaySymbols: [String] {
+        let syms = cal.veryShortWeekdaySymbols
+        let shift = max(0, cal.firstWeekday - 1)
+        return Array(syms[shift...] + syms[..<shift])
+    }
+
+    private var cells: [Int?] {
+        let range = cal.range(of: .day, in: .month, for: monthStart) ?? 1..<31
+        let firstWeekday = cal.component(.weekday, from: monthStart)
+        let leading = (firstWeekday - cal.firstWeekday + 7) % 7
+        return Array(repeating: nil, count: leading) + range.map { Optional($0) }
+    }
+
+    private func stepMonth(_ delta: Int) {
+        if let next = cal.date(byAdding: .month, value: delta, to: monthStart) {
+            month = next
+        }
+    }
+
+    var body: some View {
+        let cols = Array(repeating: GridItem(.flexible(), spacing: 2), count: 7)
+        VStack(spacing: 4) {
+            HStack {
+                Button { stepMonth(-1) } label: {
+                    Image(systemName: "chevron.left").font(.system(size: 9.5, weight: .bold))
+                        .frame(width: 22, height: 20).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(canStepBack ? Ink.ivory : Ink.dim.opacity(0.35))
+                .disabled(!canStepBack)
+                .accessibilityLabel("Previous month")
+                Spacer()
+                Text(monthTitle).font(Ink.rounded(11.5, .semibold)).foregroundStyle(Ink.ivory)
+                Spacer()
+                Button { stepMonth(1) } label: {
+                    Image(systemName: "chevron.right").font(.system(size: 9.5, weight: .bold))
+                        .frame(width: 22, height: 20).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Ink.ivory)
+                .accessibilityLabel("Next month")
+            }
+
+            LazyVGrid(columns: cols, spacing: 2) {
+                ForEach(Array(weekdaySymbols.enumerated()), id: \.offset) { _, sym in
+                    Text(sym)
+                        .font(Ink.mono(9, .semibold))
+                        .foregroundStyle(Ink.dim.opacity(0.75))
+                        .frame(height: 14)
+                }
+                ForEach(Array(cells.enumerated()), id: \.offset) { _, day in
+                    if let day, let date = cal.date(byAdding: .day, value: day - 1, to: monthStart) {
+                        let isPast = date < todayStart
+                        let isToday = cal.isDate(date, inSameDayAs: todayStart)
+                        let isSelected = selected.map { cal.isDate(date, inSameDayAs: $0) } ?? false
+                        let isHovered = hoveredDay == day && !isPast && !isSelected
+                        Button { pick(date) } label: {
+                            Text("\(day)")
+                                .font(Ink.rounded(11, isSelected || isToday ? .semibold : .medium))
+                                .monospacedDigit()
+                                .frame(maxWidth: .infinity).frame(height: 21)
+                                .foregroundStyle(isSelected ? Ink.buttonText : isPast ? Ink.dim.opacity(0.32) : Ink.ivory)
+                                .background(
+                                    Circle()
+                                        .fill(isSelected ? Ink.brass : isHovered ? Ink.ivory.opacity(0.12) : .clear)
+                                        .frame(width: 21, height: 21)
+                                )
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(isToday && !isSelected ? Ink.brass.opacity(0.75) : .clear, lineWidth: 1)
+                                        .frame(width: 21, height: 21)
+                                )
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isPast)
+                        .onHover { inside in hoveredDay = inside ? day : (hoveredDay == day ? nil : hoveredDay) }
+                    } else {
+                        Color.clear.frame(height: 21)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 6).padding(.vertical, 6)
+        .background(Ink.card.opacity(0.65), in: RoundedRectangle(cornerRadius: CapturePanel.chipRadius))
+        .overlay(RoundedRectangle(cornerRadius: CapturePanel.chipRadius).stroke(Ink.hairline))
+    }
+}
+
+private struct PanelHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+/// The panel anchored so its bottom edge sits just above the hatch; opening the deadline tray grows it upward.
+struct HatchAnchored: View {
+    @ObservedObject var model: SeaModel
+    let index: Int
+    @State private var panelHeight: CGFloat = 86
+
+    var body: some View {
+        GeometryReader { geo in
+            let panelW: CGFloat = 318
+            let margin: CGFloat = 8
+            let topMargin: CGFloat = index == 1 ? 34 : 8
+            let hatch = model.hatch[index]
+            let halfW = panelW / 2
+            let x = min(max(hatch.x, halfW + margin), max(halfW + margin, geo.size.width - halfW - margin))
+            let maxBottom = max(topMargin + panelHeight, geo.size.height - margin)
+            let bottomY = min(max(hatch.y - 6, topMargin + panelHeight), maxBottom)
+            if model.captureOpen {
+                Color.clear
+                    .frame(width: panelW, height: bottomY)
+                    .allowsHitTesting(false)
+                    .overlay(alignment: .bottom) {
+                        CapturePanel(model: model)
+                            .background(GeometryReader { p in
+                                Color.clear.preference(key: PanelHeightKey.self, value: p.size.height)
+                            })
+                    }
+                    .offset(x: x - halfW, y: 0)
+                    .transition(.asymmetric(insertion: .scale(scale: 0.05, anchor: .bottom).combined(with: .opacity).combined(with: .offset(y: 40)),
+                                            removal: .scale(scale: 0.05, anchor: .bottom).combined(with: .opacity).combined(with: .offset(y: 40))))
+            }
+        }
+        .onPreferenceChange(PanelHeightKey.self) { if $0 > 0 { panelHeight = $0 } }
+        .animation(.spring(response: 0.38, dampingFraction: 0.72), value: model.captureOpen)
+    }
+}
+
+/// Handles ⌘Z for UndoToast only when no text field or text editor is first responder in the toast's window.
+private struct UndoShortcutCatcher: NSViewRepresentable {
+    var active: Bool
+    var onUndo: () -> Void
+
+    final class CatcherView: NSView {
+        var active = false { didSet { syncMonitor() } }
+        var onUndo: () -> Void = {}
+        private var monitor: Any?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            syncMonitor()
+        }
+
+        deinit { removeMonitor() }
+
+        private func syncMonitor() {
+            if active && window != nil {
+                guard monitor == nil else { return }
+                monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                    guard let self, self.active, let win = self.window,
+                          event.window === win, win.isVisible else { return event }
+                    let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                        .subtracting([.capsLock, .numericPad, .function])
+                    guard mods == .command, event.charactersIgnoringModifiers?.lowercased() == "z" else { return event }
+                    if let responder = win.firstResponder, responder is NSText || responder is NSTextField {
+                        return event
+                    }
+                    self.onUndo()
+                    return nil
+                }
+            } else {
+                removeMonitor()
+            }
+        }
+
+        private func removeMonitor() {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+        }
+    }
+
+    func makeNSView(context: Context) -> CatcherView {
+        let view = CatcherView()
+        view.onUndo = onUndo
+        view.active = active
+        return view
+    }
+
+    func updateNSView(_ view: CatcherView, context: Context) {
+        view.onUndo = onUndo
+        view.active = active
+    }
+}
+
+struct UndoToast: View {
+    @ObservedObject var model: SeaModel
+    var shortcutEnabled: Bool = true
+    var body: some View {
+        if let gone = model.lastGone {
+            HStack(spacing: 8) {
+                Image(systemName: gone.how == .settled ? "bird" : "water.waves").font(.system(size: 11))
+                Text("\(gone.how == .settled ? "Settled" : "Drifted away") “\(gone.thing.title)”").lineLimit(1)
+                Button("Undo") { model.undo() }
+                    .buttonStyle(BevelButtonStyle(tint: Ink.ivory.opacity(0.9), capsule: true))
+            }
+            .font(Ink.rounded(11.5, .medium)).foregroundStyle(Ink.ivory)
+            .padding(.leading, 12).padding(.trailing, 4).padding(.vertical, 4)
+            .background(Ink.glass, in: Capsule()).overlay(Capsule().stroke(Ink.hairline))
+            .background(UndoShortcutCatcher(active: shortcutEnabled) { model.undo() }.frame(width: 0, height: 0))
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+}
+
+// MARK: - The menu bar popup
+
+struct PopupRoot: View {
+    /// Concentric corner: the expand button's circle shares its centre with the popup's corner arc
+    /// (corner radius = button radius + inset), so the gap between the two curves is even all the way round.
+    static let buttonSize: CGFloat = 26
+    static let buttonInset: CGFloat = 7
+    static let cornerRadius: CGFloat = buttonSize / 2 + buttonInset
+    @ObservedObject var model: SeaModel
+    @ObservedObject private var tips = Tips.shared
+    var body: some View {
+        ZStack {
+            SeaSpriteView(mode: .popup, model: model, paused: !model.popupVisible)
+            HatchAnchored(model: model, index: 0)
+            VStack {
+                HStack {
+                    Spacer()
+                    Button { model.openWindow() } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 10.5, weight: .bold))
+                            .frame(width: PopupRoot.buttonSize, height: PopupRoot.buttonSize).foregroundStyle(Ink.ivory)
+                            .background(Color(red: 0.04, green: 0.09, blue: 0.14).opacity(0.46), in: Circle())
+                            .overlay(Circle().strokeBorder(LinearGradient(colors: [Ink.ivory.opacity(0.40), Ink.brass.opacity(0.24)], startPoint: .top, endPoint: .bottom), lineWidth: 0.9))
+                            .shadow(color: .black.opacity(0.22), radius: 2.5, y: 1)
+                    }
+                    .buttonStyle(.plain).help("Open the full sea (⌘O)").keyboardShortcut("o", modifiers: .command)
+                }
+                .padding(.top, PopupRoot.buttonInset).padding(.horizontal, PopupRoot.buttonInset)
+                Spacer()
+                UndoToast(model: model, shortcutEnabled: model.popupVisible).padding(.horizontal, 10).padding(.bottom, 14)
+            }
+            // A tip's card, unrolled above its bottle (the bottle itself floats in the sea scene).
+            if !model.captureOpen {
+                TipCard(tips: tips).animation(.spring(response: 0.32, dampingFraction: 0.8), value: tips.open)
+            }
+        }
+        .frame(width: 360, height: 420)
+        .onChange(of: model.captureOpen) { if model.captureOpen { tips.done(.dropIn); tips.movedOn() } else { tips.evaluate(model) } }
+        .onChange(of: model.things.count) { tips.evaluate(model) }
+        .clipShape(RoundedRectangle(cornerRadius: PopupRoot.cornerRadius))
+        .overlay(
+            RoundedRectangle(cornerRadius: PopupRoot.cornerRadius)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [Ink.ivory.opacity(0.24), Ink.brass.opacity(0.16), Ink.hairline],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 1
+                )
+                .allowsHitTesting(false)
+        )
+        .animation(.spring(response: 0.3), value: model.lastGone?.thing.id)
+    }
+}
+
+// MARK: - The full window
+
+struct WindowRoot: View {
+    enum Tab: String, CaseIterable { case sea = "Sea", tides = "Tide Table", settled = "Recently settled", connections = "Connections", settings = "Settings" }
+    @ObservedObject var model: SeaModel
+    @ObservedObject var services: Services
+    @State private var hoveredTab: Tab?
+    private var tab: Tab { model.windowTab }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Tab.allCases, id: \.self) { t in
+                    let active = tab == t
+                    let hovered = hoveredTab == t && !active
+                    Button { model.windowTab = t } label: {
+                        // A fixed icon column, so every label starts at the same x whatever the symbol's width.
+                        HStack(spacing: 8) {
+                            Image(systemName: [Tab.sea: "water.waves", .tides: "calendar.day.timeline.left", .settled: "bird", .connections: "antenna.radiowaves.left.and.right", .settings: "gearshape"][t]!)
+                                .frame(width: 18, alignment: .center)
+                            Text(t.rawValue)
+                        }
+                            .font(Ink.rounded(12.5, active ? .semibold : .medium))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 10).padding(.vertical, 7)
+                            .foregroundStyle(active ? Ink.ivory : Ink.dim)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7)
+                                    .fill(Color(red: 1, green: 0.957, blue: 0.878).opacity(active ? 0.085 : hovered ? 0.045 : 0))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 7)
+                                            .strokeBorder(active ? Ink.brass.opacity(0.26) : .clear, lineWidth: 0.8)
+                                    )
+                            )
+                            .overlay(alignment: .leading) {
+                                if active {
+                                    Capsule()
+                                        .fill(Ink.brass)
+                                        .frame(width: 2.5, height: 14)
+                                        .padding(.leading, 2)
+                                }
+                            }
+                            // The whole row is the button, not just the drawn word and icon.
+                            .contentShape(RoundedRectangle(cornerRadius: 7))
+                    }.buttonStyle(.plain)
+                    .onHover { inside in hoveredTab = inside ? t : (hoveredTab == t ? nil : hoveredTab) }
+                }
+                Spacer()
+            }
+            .padding(.top, 16).padding(.horizontal, 12)   // under the title bar, level with the Ship's Log opposite
+            .frame(width: 176)
+            .background(Ink.sidebarFill)
+            Rectangle().fill(Ink.hairline).frame(width: 1).ignoresSafeArea(.container, edges: .top)
+            ZStack {
+                HStack(spacing: 0) {
+                    ZStack {
+                        SeaSpriteView(mode: .chart, model: model, paused: tab != .sea || !model.windowVisible, hidden: tab != .sea)
+                            .ignoresSafeArea(.container, edges: .top)
+                        HatchAnchored(model: model, index: 1)
+                            .ignoresSafeArea(.container, edges: .top)
+                        VStack { Spacer(); UndoToast(model: model, shortcutEnabled: tab == .sea).padding(.bottom, 12) }
+                    }
+                    .animation(.spring(response: 0.3), value: model.lastGone?.thing.id)
+                    Rectangle().fill(Ink.hairline).frame(width: 1).ignoresSafeArea(.container, edges: .top)
+                    DiveSpec(model: model).frame(width: 280)
+                }
+                .opacity(tab == .sea ? 1 : 0)
+                .allowsHitTesting(tab == .sea)
+                .accessibilityHidden(tab != .sea)
+
+                switch tab {
+                case .sea: EmptyView()
+                case .tides: TideTable(model: model) { model.windowTab = .sea }
+                case .settled: RecentlySettled(model: model)
+                case .connections: ConnectionsPane(services: services)
+                case .settings: SettingsPane(model: model)
+                }
+            }
+        }
+        .background(Ink.hullFill)
+        .modifier(HintLayer())
+        .preferredColorScheme(.dark)
+        .frame(minWidth: 860, idealWidth: 1060, minHeight: 560, idealHeight: 680)
+        .onChange(of: model.windowTab) { if model.windowTab != .sea && model.captureOpen { model.captureOpen = false } }
+    }
+}
+
+/// The right pane: everything you told Submarine about the selected thing, plus room to think.
+struct DiveSpec: View {
+    @ObservedObject var model: SeaModel
+    @State private var titleDraft = ""
+    @State private var titleID: UUID?
+    @FocusState private var titleFocused: Bool
+
+    var body: some View {
+        if let t = model.selected {
+            VStack(spacing: 0) {
+                let q = model.sonarQuery.trimmingCharacters(in: .whitespaces)
+                if !q.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Ink.teal)
+                        Text("Sonar: “\(q)”")
+                            .font(Ink.rounded(11, .medium))
+                            .foregroundStyle(Ink.ivory)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Button { model.sonarQuery = "" } label: {
+                            HStack(spacing: 3) {
+                                Text("Clear").font(Ink.rounded(10.5, .semibold))
+                                Image(systemName: "xmark.circle.fill").font(.system(size: 11))
+                            }
+                            .foregroundStyle(Ink.brass)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Clear active Sonar filter")
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(Ink.inset)
+                    Rectangle().fill(Ink.hairline).frame(height: 1)
+                }
+                spec(t)
+            }
+        } else {
+            bridgeOverview
+        }
+    }
+
+    private var bridgeOverview: some View {
+        let now = Date()
+        let upItems = model.things.filter { Sea.isUp($0, now: now) }
+        let stillCount = model.things.filter { !Sea.isUp($0, now: now) && Sea.isStill($0, now: now) }.count
+        let risingCount = model.things.count - upItems.count - stillCount
+        let stormCount = upItems.filter { (Sea.storm($0, now: now) ?? 0) > 0.35 }.count
+        return VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("SHIP’S LOG")
+                    .font(Ink.mono(9.5, .semibold))
+                    .tracking(1.1)
+                    .foregroundStyle(Ink.brass.opacity(0.85))
+                Text(model.things.isEmpty ? "Calm water" : "\(model.things.count) in the sea")
+                    .font(Ink.rounded(15, .semibold))
+                    .foregroundStyle(Ink.ivory)
+            }
+
+            VStack(spacing: 6) {
+                logRow(dot: Ink.brass, label: "Surface", count: upItems.count, detail: stormCount > 0 ? "\(stormCount) stormy" : nil)
+                    .hint("What to think about now.")
+                logRow(dot: Ink.teal, label: "Rising water", count: risingCount, detail: nil)
+                    .hint("Coming back up within three months.")
+                logRow(dot: Color(red: 0.44, green: 0.56, blue: 0.92), label: "Still Deep", count: stillCount, detail: nil)
+                    .hint("No clock. It waits until you fetch it.")
+            }
+            .padding(10)
+            .background(Ink.card, in: RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(Ink.hairline))
+
+            Button { model.openCapture() } label: {
+                Label("Drop something in", systemImage: "plus")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(BevelButtonStyle(tint: Ink.brass))
+
+            Rectangle().fill(Ink.hairline).frame(height: 1)
+
+            // Sonar Find + manual acoustic ping
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("SONAR")
+                        .font(Ink.mono(9.5, .semibold))
+                        .tracking(1.0)
+                        .foregroundStyle(Ink.dim)
+                    Spacer()
+                    if !model.sonarQuery.trimmingCharacters(in: .whitespaces).isEmpty {
+                        let q = model.sonarQuery.trimmingCharacters(in: .whitespaces)
+                        let hits = model.things.filter {
+                            $0.title.localizedCaseInsensitiveContains(q) || $0.notes.localizedCaseInsensitiveContains(q)
+                        }.count
+                        Text("\(hits) locked")
+                            .font(Ink.mono(9.5, .medium))
+                            .foregroundStyle(Ink.teal)
+                    }
+                }
+                HStack(spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(Ink.dim)
+                        TextField("Locate in sea…", text: $model.sonarQuery)
+                            .onSubmit { model.triggerSonarPing() }   // Return pings, same as the button
+                            .textFieldStyle(.plain)
+                            .font(Ink.rounded(12, .medium))
+                            .foregroundStyle(Ink.ivory)
+                        if !model.sonarQuery.isEmpty {
+                            Button { model.sonarQuery = "" } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(Ink.dim)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(height: 28)
+                    .background(Ink.inset, in: RoundedRectangle(cornerRadius: 7))
+                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(Ink.hairline))
+
+                    Button { model.triggerSonarPing() } label: {
+                        Image(systemName: "dot.radiowaves.right")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .frame(width: 28, height: 28)
+                            .foregroundStyle(Ink.brass)
+                            .background(Ink.card, in: RoundedRectangle(cornerRadius: 7))
+                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(Ink.brass.opacity(0.32)))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Send a manual sonar ping (Space in the sea)")
+                }
+            }
+
+            // Optical Tide Scrub: hold-to-peek read-only chronometer (springs back to Now on release)
+            TideScrubDial(model: model)
+
+            Spacer()
+
+            Text("Click any buoy or creature to inspect.\nDrag a deep item onto the submarine to haul it up.\nDrag a task to the sky and hold to settle.")
+                .font(Ink.rounded(11, .regular))
+                .foregroundStyle(Ink.dim.opacity(0.75))
+                .lineSpacing(3)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func logRow(dot: Color, label: String, count: Int, detail: String?) -> some View {
+        HStack(spacing: 8) {
+            Circle().fill(dot).frame(width: 6.5, height: 6.5).shadow(color: dot.opacity(0.55), radius: 2.5)
+                .frame(width: 8)
+            Text(label).font(Ink.rounded(12, .medium)).foregroundStyle(Ink.ivory.opacity(0.92))
+            if let detail {
+                Text(detail)
+                    .font(Ink.rounded(10, .semibold))
+                    .foregroundStyle(Ink.coral)
+                    .padding(.horizontal, 5).padding(.vertical, 1.5)
+                    .background(Ink.coral.opacity(0.14), in: Capsule())
+            }
+            Spacer()
+            Text("\(count)").font(Ink.mono(11.5, .medium)).foregroundStyle(Ink.dim)
+        }
+        .contentShape(Rectangle())   // the whole row answers the hover, not just the words
+    }
+
+    private func binding<V>(_ t: Thing, _ key: WritableKeyPath<Thing, V>) -> Binding<V> {
+        Binding(get: { model.things.first { $0.id == t.id }?[keyPath: key] ?? t[keyPath: key] },
+                set: { value in model.update(t.id) { $0[keyPath: key] = value } })
+    }
+
+    private func debouncedBinding<V>(_ t: Thing, _ key: WritableKeyPath<Thing, V>) -> Binding<V> {
+        Binding(get: { model.things.first { $0.id == t.id }?[keyPath: key] ?? t[keyPath: key] },
+                set: { value in model.updateDebounced(t.id) { $0[keyPath: key] = value } })
+    }
+
+    private func titleBinding(_ t: Thing) -> Binding<String> {
+        Binding(
+            get: { titleID == t.id ? titleDraft : t.title },
+            set: { newValue in
+                let cleaned = newValue.replacingOccurrences(of: "\n", with: " ")
+                titleID = t.id
+                titleDraft = cleaned
+                if !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    model.updateDebounced(t.id) { $0.title = cleaned }
+                }
+            }
+        )
+    }
+
+    private func commitTitle(for t: Thing) {
+        guard titleID == t.id else { return }
+        let trimmed = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            titleDraft = t.title
+        } else {
+            if titleDraft != trimmed { titleDraft = trimmed }
+            if t.title != trimmed { model.updateDebounced(t.id) { $0.title = trimmed } }
+            model.flushPendingWrites()
+        }
+    }
+
+    private func sinkDisabledReason(_ t: Thing) -> String {
+        guard let due = t.due else { return "" }
+        let calDays = Sea.calendarDays(from: .now, to: due)
+        return calDays < 0 ? "Overdue, stays on the surface" : "Due today, stays on the surface"
+    }
+
+    /// What the state in the status strip means, and what clicking it does.
+    private func stateExplanation(_ t: Thing, up: Bool, canSink: Bool) -> String {
+        if up {
+            if !canSink { return "It's due, so it stays up." }
+            return t.due != nil ? "On the surface. Sink it until it's nearly due." : "On the surface. Sink it to come back later."
+        }
+        if Sea.isFloater(t) { return "A curious creature. It wanders up, but it's shy. Float brings it up." }
+        if Sea.isTimeless(t) { return "No clock down here. Float brings it up." }
+        return "Surfaces \(Say.span(Sea.daysUntilUp(t))). Float brings it up now."
+    }
+
+    private func statusLine(_ t: Thing, up: Bool) -> String {
+        if up {
+            if let due = t.due { return "On the surface · \(Say.due(due))" }
+            return "On the surface"
+        }
+        if Sea.isFloater(t) { return "Floater · no clock" }
+        if Sea.isTimeless(t) { return "Still Deep · no clock" }
+        let days = Sea.daysUntilUp(t)
+        return "Back \(Say.span(days)) · \(Sea.zone(days: days).rawValue)"
+    }
+
+    private func buoyancyReadout(_ t: Thing, up: Bool) -> String {
+        if up { return "Surface" }
+        if t.due != nil {
+            let level = Say.buoyancyLevel(t.buoyancy)
+            guard t.earlyDays == nil else { return level }
+            let lead = Sea.leadDays(t)
+            return lead == 0 ? "\(level) · on the day" : "\(level) · \(lead)d lead"
+        }
+        return Say.buoyancyZone(t.buoyancy, kind: t.kind)
+    }
+
+    private func spec(_ t: Thing) -> some View {
+        let up = Sea.isUp(t)
+        let canSink = Sea.canSink(t)
+        let positionAction: (() -> Void)? = !up
+            ? { model.update(t.id) { Sea.surface(&$0) } }
+            : (canSink ? { model.update(t.id) { Sea.letSink(&$0) } } : nil)
+        return GeometryReader { geo in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(alignment: .top, spacing: 10) {
+                        Emblem(thing: t).frame(width: 34, height: 34)
+                        VStack(alignment: .leading, spacing: 5) {
+                            TextField("Title", text: titleBinding(t), axis: .vertical)
+                                .lineLimit(1...3)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(Ink.ivory)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .focused($titleFocused)
+                                .onSubmit { commitTitle(for: t) }
+                            KindRocker(kind: binding(t, \.kind), explain: true)
+                        }
+                    }
+                    if let source = t.source, !source.isEmpty {
+                        HStack(spacing: 6) {
+                            Circle().fill(Ink.sourceColor(source)).frame(width: 6, height: 6)
+                            Text("Dropped in by \(source)")
+                                .font(Ink.rounded(11, .medium))
+                                .foregroundStyle(Ink.dim)
+                        }
+                        .hint("\(source) added this for you.")
+                    }
+                    VStack(alignment: .leading, spacing: 5) {
+                        let strip = HStack(spacing: 8) {
+                            Circle()
+                                .fill(up ? Ink.brass : Ink.teal)
+                                .frame(width: 7, height: 7)
+                                .shadow(color: (up ? Ink.brass : Ink.teal).opacity(0.6), radius: 3)
+                            Text(statusLine(t, up: up))
+                                .font(Ink.rounded(12, .medium))
+                                .foregroundStyle(Ink.ivory)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                            Spacer(minLength: 4)
+                            if positionAction != nil {
+                                Text(up ? "Sink" : "Float")
+                                    .font(Ink.rounded(10.5, .semibold))
+                                    .foregroundStyle(up ? Ink.teal : Ink.brass)
+                            }
+                        }
+                        .padding(.horizontal, 10).padding(.vertical, 8)
+                        .background(Ink.card, in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Ink.hairline))
+                        if let action = positionAction {
+                            Button(action: action) { strip }
+                                .buttonStyle(.plain)
+                                .hint(stateExplanation(t, up: up, canSink: canSink))
+                        } else {
+                            strip.hint(stateExplanation(t, up: up, canSink: canSink))
+                        }
+                        if up && !canSink {
+                            Text(sinkDisabledReason(t))
+                                .font(Ink.rounded(11, .regular))
+                                .foregroundStyle(Ink.dim)
+                                .padding(.leading, 2)
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Buoyancy").font(Ink.rounded(11, .semibold)).foregroundStyle(Ink.dim)
+                            Spacer()
+                            Text(buoyancyReadout(t, up: up)).font(Ink.rounded(11, .semibold)).foregroundStyle(up ? Ink.brass : Sea.isFloater(t) ? Ink.bloom : Ink.teal)
+                        }
+                        .contentShape(Rectangle())
+                        .hint("How much it matters. More buoyant things come back sooner.")
+                        BuoyancyFader(buoyancy: Binding(get: { model.things.first { $0.id == t.id }?.buoyancy ?? t.buoyancy },
+                                                        set: { v in model.updateDebounced(t.id) { $0.buoyancy = v; if $0.due == nil && !$0.pinned { $0.sunkAt = .now } } }),
+                                      surfaced: Binding(get: { Sea.isUp(model.things.first { $0.id == t.id } ?? t) },
+                                                        set: { v in model.updateDebounced(t.id) { v ? Sea.surface(&$0) : Sea.letSink(&$0) } }),
+                                      width: 248,
+                                      allowSink: canSink,
+                                      hasDeadline: t.due != nil,
+                                      showFloater: t.kind == .idea)
+                    }
+                    deadlineRow(t)
+                    Rectangle().fill(Ink.hairline).frame(height: 1)
+                    TextEditor(text: debouncedBinding(t, \.notes))
+                        .font(.system(size: 12.5)).foregroundStyle(Ink.ivory).scrollContentBackground(.hidden)
+                        .padding(6).background(Ink.inset, in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Ink.hairline))
+                        .frame(minHeight: 150, maxHeight: .infinity)
+                        .overlay(alignment: .topLeading) { if t.notes.isEmpty { Text("Jot thoughts, links, sketches…").foregroundStyle(Ink.dim).font(.system(size: 12.5)).padding(11).allowsHitTesting(false) } }
+                    HStack(spacing: 8) {
+                        if t.kind == .task {
+                            Button { model.requestSettle(t.id) } label: { Label("Settle", systemImage: "bird") }.buttonStyle(BevelButtonStyle(tint: Ink.brass))
+                                .hint("Done! A bird carries it away.")
+                        } else {
+                            Button { model.update(t.id) { $0.kind = .task; Sea.surface(&$0) } } label: { Label("Make task", systemImage: "arrow.up") }.buttonStyle(BevelButtonStyle(tint: Ink.teal))
+                                .hint("Turn this idea into a task.")
+                        }
+                        Button { model.requestDrift(t.id) } label: { Text("Let drift") }.buttonStyle(BevelButtonStyle(tint: Ink.ivory.opacity(0.88)))
+                            .hint("Let it go, unfinished.")
+                        Spacer()
+                    }
+                }
+                .padding(16)
+                .frame(minHeight: geo.size.height, alignment: .top)
+            }
+        }
+        .onAppear { titleID = t.id; titleDraft = t.title }
+        .onChange(of: t.id) { titleID = t.id; titleDraft = t.title }
+        .onChange(of: t.title) { if !titleFocused && titleID == t.id && titleDraft != t.title { titleDraft = t.title } }
+        .onChange(of: titleFocused) { if !titleFocused { commitTitle(for: t) } }
+    }
+
+    @ViewBuilder private func deadlineRow(_ t: Thing) -> some View {
+        if let due = t.due {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Image(systemName: "calendar").foregroundStyle(Ink.dim)
+                    DatePicker("", selection: Binding(get: { due }, set: { d in model.update(t.id) { $0.due = Sea.deadline(on: d) } }), displayedComponents: .date).labelsHidden()
+                    Spacer()
+                    Button { model.update(t.id) { $0.due = nil; $0.sunkAt = .now } } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain).foregroundStyle(Ink.dim)
+                }
+                HStack {
+                    Stepper(value: Binding(get: { Sea.leadDays(t) }, set: { v in model.update(t.id) { $0.earlyDays = v } }), in: 0...60) {
+                        Text(Sea.leadDays(t) == 0 ? "Surface on the day" : "Surface \(Sea.leadDays(t))d early")
+                            .font(Ink.rounded(11.5, .medium))
+                            .foregroundStyle(Ink.ivory)
+                    }
+                    if t.earlyDays != nil {
+                        Button("Auto") { model.update(t.id) { $0.earlyDays = nil } }.buttonStyle(.plain).font(Ink.rounded(10.5, .semibold)).foregroundStyle(Ink.teal)
+                            .hint("Let buoyancy decide again.")
+                    } else {
+                        Text("Auto").font(Ink.rounded(10.5, .medium)).foregroundStyle(Ink.dim)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Ink.card, in: RoundedRectangle(cornerRadius: 4))
+                            .overlay(RoundedRectangle(cornerRadius: 4).stroke(Ink.hairline))
+                            .hint("Set by buoyancy. Use the arrows to choose.")
+                    }
+                }
+            }
+        } else {
+            Button {
+                let target = Calendar.current.date(byAdding: .day, value: 7, to: .now) ?? .now
+                model.update(t.id) { $0.due = Sea.deadline(on: target); $0.pinned = false }
+            } label: {
+                Label("Add deadline", systemImage: "calendar.badge.plus")
+            }.buttonStyle(.plain).foregroundStyle(Ink.dim).font(Ink.rounded(12, .medium))
+            .hint("It surfaces a few days before it's due.")
+        }
+    }
+}
+
+/// Hold-to-peek brass chronometer: drag right to preview how the sea rises over the next 90 days; springs back to Now on release.
+/// Strictly read-only — never modifies any stored item.
+struct TideScrubDial: View {
+    @ObservedObject var model: SeaModel
+    @State private var displayDays: Double = 0
+    @State private var lastMilestone: Int = 0
+    @GestureState private var isDragging = false
+
+    private static let dateFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MMM d"
+        return f
+    }()
+
+    private var readout: String {
+        let d = Int(displayDays.rounded())
+        if d <= 0 { return "Now" }
+        let future = Calendar.current.date(byAdding: .day, value: d, to: .now) ?? .now
+        return "+\(d)d · \(Self.dateFmt.string(from: future))"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("TIDE SCRUB")
+                    .font(Ink.mono(9.5, .semibold))
+                    .tracking(1.0)
+                    .foregroundStyle(displayDays > 0.5 ? Ink.brass : Ink.dim)
+                Spacer()
+                Text(readout)
+                    .font(Ink.mono(10, .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(displayDays > 0.5 ? Ink.brass : Ink.dim)
+            }
+
+            GeometryReader { geo in
+                let w = max(40, geo.size.width)
+                let frac = CGFloat(min(1, max(0, displayDays / Sea.thermoclineDays)))
+                let thumbX = 7 + frac * (w - 14)
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(Ink.inset)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(displayDays > 0.5 ? Ink.brass.opacity(0.45) : Ink.hairline))
+                    // Brass vernier dial ticks (Now, 1w, 1m, 2m, 3m)
+                    Canvas { ctx, size in
+                        let stops: [(CGFloat, Bool)] = [
+                            (0.0, true), (7.0 / 90.0, false), (14.0 / 90.0, false),
+                            (30.0 / 90.0, true), (60.0 / 90.0, false), (1.0, true)
+                        ]
+                        for (s, major) in stops {
+                            let x = 7 + s * (size.width - 14)
+                            let h: CGFloat = major ? 10 : 6
+                            let y0 = (size.height - h) / 2
+                            var p = Path()
+                            p.move(to: CGPoint(x: x, y: y0))
+                            p.addLine(to: CGPoint(x: x, y: y0 + h))
+                            ctx.stroke(p, with: .color(Ink.ivory.opacity(major ? 0.34 : 0.16)), lineWidth: major ? 1.1 : 0.8)
+                        }
+                    }
+                    // Warm illuminated sweep trail from Now to handle
+                    Capsule()
+                        .fill(LinearGradient(colors: [Ink.teal.opacity(0.45), Ink.brass.opacity(0.85)], startPoint: .leading, endPoint: .trailing))
+                        .frame(width: max(0, thumbX - 7), height: 3)
+                        .offset(x: 7)
+                    // Brass vernier thumb knob
+                    RoundedRectangle(cornerRadius: 3)
+                        .fill(LinearGradient(colors: [Ink.ivory, Ink.brass], startPoint: .top, endPoint: .bottom))
+                        .frame(width: 8, height: 16)
+                        .shadow(color: Ink.brass.opacity(displayDays > 0.5 ? 0.65 : 0.25), radius: 3)
+                        .offset(x: thumbX - 4)
+                }
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .updating($isDragging) { _, state, _ in state = true }
+                        .onChanged { v in
+                            let raw = Double(min(1, max(0, (v.location.x - 7) / max(1, w - 14))))
+                            let days = raw * Sea.thermoclineDays
+                            model.previewScrubbing = true
+                            model.previewDaysOffset = days
+                            displayDays = days
+                            let milestone = days >= 88 ? 3 : (days >= 30 ? 2 : (days >= 7 ? 1 : 0))
+                            if milestone != lastMilestone {
+                                lastMilestone = milestone
+                                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+                            }
+                        }
+                        .onEnded { _ in
+                            endScrub()
+                        }
+                )
+            }
+            .frame(height: 26)
+            .onChange(of: isDragging) { if !isDragging { endScrub() } }
+            .onDisappear { model.previewScrubbing = false; model.previewDaysOffset = 0; displayDays = 0; lastMilestone = 0 }
+
+            HStack {
+                Text("Now")
+                Spacer()
+                Text("1m")
+                Spacer()
+                Text("3m")
+            }
+            .font(Ink.mono(8.5, .regular))
+            .foregroundStyle(Ink.dim.opacity(0.62))
+            .padding(.horizontal, 2)
+        }
+        .onAppear { if model.previewDaysOffset > 0 { displayDays = model.previewDaysOffset } }
+        .help("Hold and drag to peek up to 90 days ahead. Release to return to Now.")
+    }
+
+    private func endScrub() {
+        model.previewScrubbing = false
+        lastMilestone = 0
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) {
+            displayDays = 0
+        }
+    }
+}
+
+/// A tiny handcrafted tapered maritime buoy or bioluminescent creature matching the sea artwork for lists and the inspector.
+struct Emblem: View {
+    let thing: Thing
+    var body: some View {
+        let up = Sea.isUp(thing)
+        let species = ThingNode.creatureSpecies(for: thing.id)
+        let creatureCol = Color(nsColor: ThingNode.creatureColor(for: thing.id))
+        Canvas { ctx, size in
+            let w = size.width, h = size.height
+            let cx = w / 2, cy = h / 2
+            let scale = 0.72 + CGFloat(thing.buoyancy) * 0.28
+            let u = min(w, h) * 0.44 * scale
+            if thing.kind == .task {
+                // Tapered steel lattice mast
+                var mast = Path()
+                mast.move(to: CGPoint(x: cx - u * 0.36, y: cy - u * 0.04))
+                mast.addLine(to: CGPoint(x: cx - u * 0.16, y: cy - u * 0.78))
+                mast.addLine(to: CGPoint(x: cx + u * 0.16, y: cy - u * 0.78))
+                mast.addLine(to: CGPoint(x: cx + u * 0.36, y: cy - u * 0.04))
+                ctx.stroke(mast, with: .color(up ? Color(red: 0.70, green: 0.75, blue: 0.79) : Color(red: 0.42, green: 0.62, blue: 0.74)), lineWidth: max(0.9, u * 0.11))
+
+                // Top brass beacon collar + warm lantern bulb
+                let cap = CGRect(x: cx - u * 0.24, y: cy - u * 0.86, width: u * 0.48, height: u * 0.14)
+                ctx.fill(Path(roundedRect: cap, cornerRadius: 0.9), with: .color(Ink.brass))
+                let bulb = CGRect(x: cx - u * 0.17, y: cy - u * 1.06, width: u * 0.34, height: u * 0.24)
+                ctx.fill(Path(ellipseIn: bulb), with: .color(up ? Color(red: 1.0, green: 0.96, blue: 0.82) : Ink.teal))
+
+                // Tapered chamfered maritime hull
+                var hull = Path()
+                hull.move(to: CGPoint(x: cx - u * 0.56, y: cy - u * 0.08))
+                hull.addLine(to: CGPoint(x: cx + u * 0.56, y: cy - u * 0.08))
+                hull.addLine(to: CGPoint(x: cx + u * 0.82, y: cy + u * 0.44))
+                hull.addLine(to: CGPoint(x: cx + u * 0.46, y: cy + u * 0.84))
+                hull.addLine(to: CGPoint(x: cx - u * 0.46, y: cy + u * 0.84))
+                hull.addLine(to: CGPoint(x: cx - u * 0.82, y: cy + u * 0.44))
+                hull.closeSubpath()
+
+                let bodyGrad: [Color] = up
+                    ? [Ink.ivory, Color(red: 0.86, green: 0.88, blue: 0.87), Color(red: 0.50, green: 0.60, blue: 0.66)]
+                    : [Color(red: 0.80, green: 0.92, blue: 0.98), Color(red: 0.34, green: 0.58, blue: 0.74), Color(red: 0.14, green: 0.30, blue: 0.46)]
+                ctx.fill(hull, with: .linearGradient(Gradient(colors: bodyGrad), startPoint: CGPoint(x: cx + u * 0.5, y: cy - u * 0.2), endPoint: CGPoint(x: cx - u * 0.6, y: cy + u * 0.85)))
+
+                // Clipped maritime vermilion / pelagic teal signal band
+                ctx.drawLayer { layer in
+                    layer.clip(to: hull)
+                    let bandRect = CGRect(x: cx - u, y: cy + u * 0.24, width: u * 2, height: u * 0.34)
+                    layer.fill(Path(bandRect), with: .color(up ? Ink.coral : Ink.teal))
+                    var brassTrim = Path()
+                    brassTrim.move(to: CGPoint(x: cx - u, y: cy + u * 0.24))
+                    brassTrim.addLine(to: CGPoint(x: cx + u, y: cy + u * 0.24))
+                    layer.stroke(brassTrim, with: .color(Ink.brass.opacity(0.85)), lineWidth: 0.9)
+                }
+            } else {
+                // Soft bioluminescent aura
+                let glowRect = CGRect(x: cx - u * 1.15, y: cy - u * 1.15, width: u * 2.3, height: u * 2.3)
+                ctx.fill(Path(ellipseIn: glowRect), with: .radialGradient(Gradient(colors: [creatureCol.opacity(0.32), .clear]), center: CGPoint(x: cx, y: cy), startRadius: 0, endRadius: u * 1.15))
+
+                switch species {
+                case 0: // Sea Angel
+                    for dir in [-1.0, 1.0] as [CGFloat] {
+                        var wing = Path()
+                        wing.move(to: CGPoint(x: cx + dir * u * 0.18, y: cy - u * 0.14))
+                        wing.addQuadCurve(to: CGPoint(x: cx + dir * u * 0.96, y: cy + u * 0.10), control: CGPoint(x: cx + dir * u * 0.78, y: cy - u * 0.44))
+                        wing.addQuadCurve(to: CGPoint(x: cx + dir * u * 0.16, y: cy + u * 0.28), control: CGPoint(x: cx + dir * u * 0.66, y: cy + u * 0.42))
+                        wing.closeSubpath()
+                        ctx.fill(wing, with: .color(creatureCol.opacity(0.60)))
+                    }
+                    var body = Path()
+                    body.move(to: CGPoint(x: cx, y: cy - u * 0.84))
+                    body.addQuadCurve(to: CGPoint(x: cx + u * 0.42, y: cy - u * 0.08), control: CGPoint(x: cx + u * 0.44, y: cy - u * 0.60))
+                    body.addQuadCurve(to: CGPoint(x: cx, y: cy + u * 0.90), control: CGPoint(x: cx + u * 0.34, y: cy + u * 0.56))
+                    body.addQuadCurve(to: CGPoint(x: cx - u * 0.42, y: cy - u * 0.08), control: CGPoint(x: cx - u * 0.34, y: cy + u * 0.56))
+                    body.addQuadCurve(to: CGPoint(x: cx, y: cy - u * 0.84), control: CGPoint(x: cx - u * 0.44, y: cy - u * 0.60))
+                    body.closeSubpath()
+                    ctx.fill(body, with: .radialGradient(Gradient(colors: [.white.opacity(0.95), creatureCol.opacity(0.88), creatureCol.opacity(0.55)]), center: CGPoint(x: cx, y: cy - u * 0.18), startRadius: 0, endRadius: u))
+
+                case 1: // Comb Jelly
+                    let oval = CGRect(x: cx - u * 0.64, y: cy - u * 0.82, width: u * 1.28, height: u * 1.62)
+                    ctx.fill(Path(ellipseIn: oval), with: .radialGradient(Gradient(colors: [.white.opacity(0.90), creatureCol.opacity(0.80), creatureCol.opacity(0.42)]), center: CGPoint(x: cx, y: cy - u * 0.22), startRadius: 0, endRadius: u * 0.95))
+                    for dx in [-0.30, 0.0, 0.30] as [CGFloat] {
+                        var rib = Path()
+                        rib.move(to: CGPoint(x: cx + dx * u * 0.5, y: cy - u * 0.72))
+                        rib.addQuadCurve(to: CGPoint(x: cx + dx * u * 0.5, y: cy + u * 0.72), control: CGPoint(x: cx + dx * u * 1.35, y: cy))
+                        ctx.stroke(rib, with: .color(.white.opacity(0.68)), lineWidth: 0.85)
+                    }
+
+                case 3: // Glass Nautilus
+                    let shell = CGRect(x: cx - u * 0.74, y: cy - u * 0.74, width: u * 1.48, height: u * 1.48)
+                    ctx.fill(Path(ellipseIn: shell), with: .radialGradient(Gradient(colors: [.white.opacity(0.92), creatureCol.opacity(0.82), creatureCol.opacity(0.45)]), center: CGPoint(x: cx - u * 0.12, y: cy - u * 0.18), startRadius: 0, endRadius: u * 0.85))
+                    var spiral = Path()
+                    spiral.addArc(center: CGPoint(x: cx + u * 0.06, y: cy + u * 0.04), radius: u * 0.44, startAngle: .degrees(10), endAngle: .degrees(300), clockwise: false)
+                    ctx.stroke(spiral, with: .color(.white.opacity(0.75)), lineWidth: 1.0)
+                    ctx.fill(Path(ellipseIn: CGRect(x: cx - u * 0.18, y: cy - u * 0.18, width: u * 0.36, height: u * 0.36)), with: .color(.white.opacity(0.82)))
+
+                default: // 2: Ribbon Medusa
+                    for i in -1...1 {
+                        var p = Path()
+                        let tx = cx + CGFloat(i) * u * 0.36
+                        p.move(to: CGPoint(x: tx, y: cy + u * 0.08))
+                        p.addQuadCurve(to: CGPoint(x: tx + CGFloat(i) * u * 0.14, y: cy + u * 0.92), control: CGPoint(x: tx - CGFloat(i) * u * 0.18, y: cy + u * 0.52))
+                        ctx.stroke(p, with: .color(creatureCol.opacity(0.75)), lineWidth: 1.05)
+                    }
+                    var bell = Path()
+                    bell.move(to: CGPoint(x: cx - u * 0.78, y: cy + u * 0.10))
+                    bell.addQuadCurve(to: CGPoint(x: cx, y: cy - u * 0.84), control: CGPoint(x: cx - u * 0.78, y: cy - u * 0.84))
+                    bell.addQuadCurve(to: CGPoint(x: cx + u * 0.78, y: cy + u * 0.10), control: CGPoint(x: cx + u * 0.78, y: cy - u * 0.84))
+                    bell.addQuadCurve(to: CGPoint(x: cx, y: cy + u * 0.16), control: CGPoint(x: cx + u * 0.38, y: cy + u * 0.28))
+                    bell.addQuadCurve(to: CGPoint(x: cx - u * 0.78, y: cy + u * 0.10), control: CGPoint(x: cx - u * 0.38, y: cy + u * 0.28))
+                    bell.closeSubpath()
+                    ctx.fill(bell, with: .radialGradient(Gradient(colors: [.white.opacity(0.95), creatureCol.opacity(0.86), creatureCol.opacity(0.56)]), center: CGPoint(x: cx + u * 0.12, y: cy - u * 0.34), startRadius: 0, endRadius: u * 0.92))
+                }
+            }
+        }
+    }
+}
+
+/// When things come back up, in order. The window's calm list view.
+struct TideTable: View {
+    @ObservedObject var model: SeaModel
+    let showInSea: () -> Void
+    var body: some View {
+        let now = Date()
+        let groups = Dictionary(grouping: model.things) { Sea.zone(days: Sea.daysUntilUp($0, now: now)) }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                ForEach(Zone.allCases, id: \.self) { zone in
+                    if let items = groups[zone], !items.isEmpty {
+                        let sorted: [Thing] = zone == .surface
+                            ? items.sorted {
+                                let u0 = Sea.urgency($0, now: now), u1 = Sea.urgency($1, now: now)
+                                if u0 != u1 { return u0 > u1 }
+                                return $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+                            }
+                            : items.sorted { Sea.fathom($0, now: now) < Sea.fathom($1, now: now) }
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(zone.rawValue).font(Ink.rounded(12, .semibold)).foregroundStyle(Ink.dim)
+                            ForEach(sorted) { t in
+                                Button { model.selectedID = t.id; showInSea() } label: {
+                                    HStack(spacing: 10) {
+                                        Emblem(thing: t).frame(width: 22, height: 22)
+                                        Text(t.title).font(.system(size: 13)).foregroundStyle(Ink.ivory)
+                                        Spacer()
+                                        Text(Say.whereIs(t, now: now)).font(Ink.mono(10.5, .regular)).foregroundStyle(Ink.dim)
+                                    }
+                                    .padding(.horizontal, 10).padding(.vertical, 6)
+                                    .background(Ink.card, in: RoundedRectangle(cornerRadius: 8))
+                                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Ink.hairline))
+                                }.buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+                if model.things.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("The sea is empty.").foregroundStyle(Ink.dim)
+                        Button { showInSea(); model.openCapture() } label: { Label("Add something", systemImage: "plus") }
+                            .buttonStyle(BevelButtonStyle(tint: Ink.brass))
+                    }
+                }
+            }
+            .frame(maxWidth: 720, alignment: .leading)
+            .padding(22)
+            .frame(maxWidth: .infinity)   // one centred column, the same on every tab
+        }
+    }
+}
+
+struct SettingsPane: View {
+    @ObservedObject var model: SeaModel
+    @ObservedObject private var tips = Tips.shared
+    @State private var launchAtLogin = LaunchAtLogin.isEnabled
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                card {
+                    Toggle("Open Submarine when you sign in", isOn: $launchAtLogin)
+                        .onChange(of: launchAtLogin) { try? LaunchAtLogin.setEnabled(launchAtLogin) }
+                        .disabled(!LaunchAtLogin.isSupported)
+                    Rectangle().fill(Ink.hairline).frame(height: 1)
+                    HStack {
+                        Text("Sea file")
+                        Spacer()
+                        Text((model.store.url.path as NSString).abbreviatingWithTildeInPath).font(Ink.mono(11)).foregroundStyle(Ink.dim)
+                            .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                        Button("Show") { NSWorkspace.shared.activateFileViewerSelecting([model.store.url]) }
+                    }
+                    if let problem = model.problem { Text(problem).foregroundStyle(Ink.coral) }
+                }
+                card {
+                    Text("Getting started").font(Ink.rounded(12, .semibold)).foregroundStyle(Ink.dim)
+                    Toggle("Show short tips as I go", isOn: $tips.enabled)
+                    HStack {
+                        Button("Show tips again") { tips.reset() }
+                        Button("Show the welcome again") { model.showWelcome() }
+                    }
+                }
+            }
+            .frame(maxWidth: 720, alignment: .leading)
+            .padding(22)
+            .frame(maxWidth: .infinity)   // one centred column, the same on every tab
+        }
+    }
+
+    private func card<C: View>(@ViewBuilder _ content: () -> C) -> some View {
+        VStack(alignment: .leading, spacing: 10) { content() }
+            .toggleStyle(RowSwitch()).font(.system(size: 12.5)).foregroundStyle(Ink.ivory)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12).background(Ink.card, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Ink.hairline))
+    }
+}
+
+/// A settings row: the label on the left and a brass switch lined up on the right, like every other row.
+struct RowSwitch: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack {
+            configuration.label
+            Spacer(minLength: 12)
+            Toggle(isOn: configuration.$isOn) { configuration.label }   // keeps its name for VoiceOver
+                .labelsHidden().toggleStyle(.switch).tint(Ink.brass)
+        }
+    }
+}
+
+enum LaunchAtLogin {
+    static var isSupported: Bool { Bundle.main.bundleURL.pathExtension == "app" }
+    static var isEnabled: Bool { isSupported && [.enabled, .requiresApproval].contains(SMAppService.mainApp.status) }
+    static func setEnabled(_ enabled: Bool) throws {
+        guard isSupported else { return }
+        if enabled { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+    }
+}
+
+
+// MARK: - Recently settled: everything settled or let drift in the last 30 days
+
+struct RecentlySettled: View {
+    @ObservedObject var model: SeaModel
+    @State private var confirmEmpty = false
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Settled and drifted things wait here for 30 days, then they're gone for good.").foregroundStyle(Ink.dim).font(.system(size: 12))
+                    Spacer()
+                    if !model.gone.isEmpty {
+                        Button("Empty") { confirmEmpty = true }.buttonStyle(.plain).foregroundStyle(Ink.coral).font(Ink.rounded(12, .semibold))
+                    }
+                }
+                if model.gone.isEmpty { Text("Nothing here yet.").foregroundStyle(Ink.dim).padding(.top, 20) }
+                ForEach(model.gone) { g in
+                    HStack(spacing: 10) {
+                        Image(systemName: g.how == .settled ? "bird" : "water.waves").foregroundStyle(g.how == .settled ? Ink.brass : Ink.teal).frame(width: 22)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(g.thing.title).font(.system(size: 13, weight: .medium)).foregroundStyle(Ink.ivory)
+                            Text("\(g.how == .settled ? "Settled" : "Drifted") \(Say.ago(g.at)) · \(deletesIn(g.at))")
+                                .font(Ink.rounded(11, .regular)).monospacedDigit().foregroundStyle(Ink.dim)
+                        }
+                        Spacer()
+                        Button("Restore") { model.restore(g.id) }.buttonStyle(BevelButtonStyle(tint: Ink.teal))
+                        Button { model.deleteForever(g.id) } label: { Image(systemName: "trash") }.buttonStyle(.plain).foregroundStyle(Ink.dim).help("Delete forever")
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 7)
+                    .background(Ink.card, in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Ink.hairline))
+                }
+            }
+            .frame(maxWidth: 720, alignment: .leading)
+            .padding(22)
+            .frame(maxWidth: .infinity)   // one centred column, the same on every tab
+        }
+        .confirmationDialog("Delete everything in Recently settled for good?", isPresented: $confirmEmpty) {
+            Button("Delete forever", role: .destructive) { model.emptyRecentlySettled() }
+        }
+    }
+    private func deletesIn(_ date: Date) -> String {
+        let remaining = max(0, Int(ceil(SeaFile.keepGoneDays - max(0, Date().timeIntervalSince(date)) / 86_400)))
+        if remaining == 0 { return "deletes today" }
+        return remaining == 1 ? "deletes in 1 day" : "deletes in \(remaining) days"
+    }
+}
+
+// MARK: - Connections: the submarine's radio room
+
+@MainActor final class Radio: ObservableObject {
+    struct Station: Identifiable { let host: Host; let installed: Bool; let connected: Bool; let lastUse: Date?; var id: String { host.id } }
+    @Published private(set) var stations: [Station] = []
+    @Published private(set) var answering = false
+    @Published private(set) var note: [Host: String] = [:]
+    @Published private(set) var busy: Host?
+
+    func refresh(runSelfTest: Bool = false) {
+        stations = Host.allCases.map { Station(host: $0, installed: Connections.isInstalled($0), connected: Connections.isConnected($0), lastUse: Connections.lastUse($0)) }
+        guard runSelfTest else { return }
+        DispatchQueue.global(qos: .utility).async {
+            let ok = Connections.selfTest()
+            DispatchQueue.main.async { self.answering = ok }
+        }
+    }
+
+    func toggle(_ station: Station) {
+        busy = station.host
+        let host = station.host, connected = station.connected
+        DispatchQueue.global(qos: .userInitiated).async {
+            let message: String
+            do { message = (connected ? try Connections.disconnect(host) : try Connections.connect(host)).message }
+            catch { message = "That didn't work: \(error.localizedDescription)" }
+            DispatchQueue.main.async { self.note[host] = message; self.busy = nil; self.refresh(runSelfTest: true) }
+        }
+    }
+}
+
+struct ConnectionsPane: View {
+    @ObservedObject var services: Services
+    @StateObject private var radio = Radio()
+    private let tick = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Let your AI apps drop things into your sea and read it. Nothing happens unless you ask them to.")
+                    .font(.system(size: 12)).foregroundStyle(Ink.dim)
+                ForEach(radio.stations.filter(\.installed)) { station(row: $0) }
+                let missing = radio.stations.filter { !$0.installed }
+                if !missing.isEmpty {
+                    DisclosureGroup("Not on this Mac") {
+                        ForEach(missing) { Text($0.host.label).foregroundStyle(Ink.dim).font(.system(size: 12)).frame(maxWidth: .infinity, alignment: .leading) }
+                    }.font(Ink.rounded(12, .medium)).foregroundStyle(Ink.dim)
+                }
+                Rectangle().fill(Ink.hairline).frame(height: 1).padding(.vertical, 4)
+                notifications
+                calendar
+            }
+            .frame(maxWidth: 720, alignment: .leading)
+            .padding(22)
+            .frame(maxWidth: .infinity)   // one centred column, the same on every tab
+        }
+        .onAppear { radio.refresh(runSelfTest: true); services.loadCalendars() }
+        .onReceive(tick) { _ in radio.refresh(runSelfTest: false) }
+    }
+
+    private func light(_ color: Color) -> some View {
+        Circle().fill(color).frame(width: 9, height: 9).shadow(color: color.opacity(0.65), radius: 3.5)
+    }
+
+    @ViewBuilder private func station(row: Radio.Station) -> some View {
+        let color: Color = !row.connected ? .gray.opacity(0.4) : row.lastUse != nil ? Ink.seafoam : Ink.brass
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                light(color)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(row.host.label).font(Ink.rounded(13, .semibold)).foregroundStyle(Ink.ivory)
+                    Text(status(row)).font(.system(size: 11.5)).foregroundStyle(Ink.dim)
+                }
+                Spacer()
+                if radio.busy == row.host { ProgressView().controlSize(.small) }
+                Button(row.connected ? "Disconnect" : "Connect") { radio.toggle(row) }
+                    .buttonStyle(BevelButtonStyle(tint: row.connected ? Ink.ivory.opacity(0.88) : Ink.brass))
+                    .disabled(radio.busy != nil)
+            }
+            if let note = radio.note[row.host] { Text(note).font(.system(size: 11.5)).foregroundStyle(Ink.teal) }
+            if row.connected {
+                HStack(spacing: 6) {
+                    Text("Try: “Put ‘renew passport, due Jan 30’ in Submarine.”").font(.system(size: 11.5)).foregroundStyle(Ink.ivory.opacity(0.82))
+                    Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString("Put 'renew passport, due Jan 30' in Submarine.", forType: .string) } label: {
+                        Image(systemName: "doc.on.doc")
+                    }.buttonStyle(.plain).foregroundStyle(Ink.dim).help("Copy")
+                }
+            }
+            DisclosureGroup("Show details") {
+                Text(details(row.host)).font(Ink.mono(10)).foregroundStyle(Ink.dim).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            }.font(Ink.rounded(11, .medium)).foregroundStyle(Ink.dim)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12).background(Ink.card, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Ink.hairline))
+    }
+
+    private func status(_ row: Radio.Station) -> String {
+        guard row.connected else { return row.host.blurb }
+        if let used = row.lastUse {
+            return "Connected · \(row.host.name) used it \(Say.ago(used))"
+        }
+        return radio.answering ? "Ready. Open a new \(row.host == .codex ? "Codex session" : row.host == .claude ? "Claude chat" : "session") to start." : "Connected, but Submarine isn't answering yet."
+    }
+
+    private func details(_ host: Host) -> String {
+        switch host {
+        case .claude: return "Builds \(Connections.folder.appendingPathComponent("Submarine.mcpb").path) (a Claude Desktop Extension) and opens it in Claude, which asks you to install it. Submarine doesn't edit Claude's files. Remove it in Claude → Settings → Extensions."
+        case .codex: return "Adds this to \(Connections.codexConfig.path) (a backup is made first):\n\n\(Connections.codexBlock)"
+        case .claudeCode: return "Runs: claude mcp add --scope user submarine -- \(Connections.launcher.path)"
+        }
+    }
+
+    private var notifications: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Notifications").font(Ink.rounded(12, .semibold)).foregroundStyle(Ink.dim)
+            Toggle("Tell me when a task surfaces", isOn: Binding(get: { services.notifyTasks }, set: { services.setNotifications(tasks: $0, ideas: services.notifyIdeas) }))
+            Toggle("Tell me when a creature comes back up", isOn: Binding(get: { services.notifyIdeas }, set: { services.setNotifications(tasks: services.notifyTasks, ideas: $0) }))
+            if services.notificationsDenied {
+                HStack {
+                    Text("Notifications are turned off for Submarine in System Settings.").font(.system(size: 11.5)).foregroundStyle(Ink.coral)
+                    Button("Open Notification Settings") { services.openNotificationSettings() }.buttonStyle(.link)
+                }
+            }
+        }
+        .toggleStyle(RowSwitch()).font(.system(size: 12.5)).foregroundStyle(Ink.ivory)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12).background(Ink.card, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Ink.hairline))
+    }
+
+    private var calendar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Calendar").font(Ink.rounded(12, .semibold)).foregroundStyle(Ink.dim)
+            Toggle("Put tasks with deadlines in my calendar", isOn: Binding(get: { services.calendarOn }, set: { $0 ? services.turnOnCalendar() : services.turnOffCalendar() }))
+            if services.calendarOn && services.calendarAccess == .fullAccess {
+                Picker("Calendar", selection: Binding(get: { services.calendarID ?? "" }, set: { services.calendarID = $0.isEmpty ? nil : $0 })) {
+                    ForEach(services.calendars, id: \.calendarIdentifier) { cal in
+                        Text("\(cal.title) — \(cal.source.title)").tag(cal.calendarIdentifier)
+                    }
+                }
+                if !services.calendars.contains(where: { $0.title == "Submarine" }) {
+                    Button("Use a new “Submarine” calendar") { services.useNewSubmarineCalendar() }.buttonStyle(.link)
+                }
+                Text("One event on each due date, with an alert when it surfaces. \(services.mirrored) in sync.").font(.system(size: 11.5)).foregroundStyle(Ink.dim)
+                if !services.hasGoogle {
+                    HStack {
+                        Text("Use Google Calendar? Add your Google account to your Mac, and its calendars appear here.").font(.system(size: 11.5)).foregroundStyle(Ink.dim)
+                        Button("Open Internet Accounts") { services.openInternetAccounts() }.buttonStyle(.link)
+                    }
+                }
+            } else if services.calendarAccess == .denied || services.calendarAccess == .restricted || services.calendarAccess == .writeOnly {
+                HStack {
+                    Text(calendarGuidanceText).font(.system(size: 11.5)).foregroundStyle(Ink.coral)
+                    Button("Open Privacy Settings") { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars")!) }.buttonStyle(.link)
+                }
+            }
+        }
+        .toggleStyle(RowSwitch()).font(.system(size: 12.5)).foregroundStyle(Ink.ivory)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12).background(Ink.card, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Ink.hairline))
+    }
+
+    private var calendarGuidanceText: String {
+        switch services.calendarAccess {
+        case .restricted: return "Calendar access is restricted on this Mac."
+        case .writeOnly: return "Submarine needs full Calendar access to keep events in sync."
+        default: return "Calendar access is turned off for Submarine."
+        }
+    }
+}

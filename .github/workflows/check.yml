@@ -1,0 +1,25 @@
+name: Checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build
+        run: bash macos/build.sh "$PWD/.build/Submarine.app"
+      - name: Command line and placement
+        run: python3 tests/smoke.py ".build/Submarine.app/Contents/MacOS/submarine"
+      - name: Agents, Recently settled, and connections
+        run: python3 tests/bridge.py ".build/Submarine.app/Contents/MacOS/submarine"
