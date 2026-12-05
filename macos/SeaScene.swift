@@ -223,6 +223,7 @@ final class SeaView: SKView {
     private var cachedSonarMatches: Set<UUID> = []
     private var lastLayoutPreviewDays: Double = 0
     private var lastLayoutDraftKey: DraftSlotKey?
+    private var captureHere: Bool { model.isCapturing(in: mode) }
     private var lastPublishedHatch = CGPoint(x: -999, y: -999)
     private var foamGlints: [(node: SKSpriteNode, xFrac: CGFloat, phase: Double, baseAlpha: CGFloat)] = []
     private var raySprites: [(node: SKSpriteNode, baseAlpha: CGFloat, phase: Double, baseX: CGFloat)] = []
@@ -949,7 +950,7 @@ final class SeaView: SKView {
         setOutingVisibility(visible)
         // Any recent input (pointing, scrolling, clicking, typing) holds an outing back; a few idle seconds let one go.
         // A selection alone doesn't: in the window something is nearly always selected.
-        let interacting = previewing || grab != nil || bottleGrab != nil || model.captureOpen || clock - lastActive < 4
+        let interacting = previewing || grab != nil || bottleGrab != nil || captureHere || clock - lastActive < 4
         guard visible, !model.things.isEmpty,
               model.floaterOutings.canBegin(scene: outingScene, interacting: interacting) else { return }
         let candidates = things.compactMap { thing -> UUID? in
@@ -1233,7 +1234,7 @@ final class SeaView: SKView {
         lastActive = clock
         // One event never teleports the camera, whatever the device's acceleration.
         let dy = max(-90, min(90, -deltaY * (precise ? 1 : 22)))
-        guard !model.captureOpen else { return }
+        guard !captureHere else { return }
         if mode == .chart {
             lastWheel = clock
             if precise {
@@ -1339,7 +1340,7 @@ final class SeaView: SKView {
     /// shared, but the camera and buoy positions belong to this particular sea.
     var headlampAim: (point: CGPoint?, followsBuoy: Bool) {
         let diving = mode == .popup ? depthMode == .under : camY > 12
-        if diving, isSceneVisible, !model.captureOpen,
+        if diving, isSceneVisible, !captureHere,
            let selected = model.selected, selected.kind == .task,
            let buoy = nodes[selected.id], buoy.kind == .task, buoy.parent != nil,
            !buoy.isHidden, !buoy.leaving, !buoy.carried, buoy.birth == nil {
@@ -1486,7 +1487,7 @@ final class SeaView: SKView {
             model.openCapture(mode); return
         }
         skyBrush(worldPointer, poke: true)
-        if model.captureOpen { model.captureOpen = false }
+        model.closeCapture(in: mode)
         model.selectedID = nil
     }
 
@@ -1560,7 +1561,7 @@ final class SeaView: SKView {
     override func rightMouseDown(with event: NSEvent) {
         lastActive = clock
         lastClick = nil
-        guard !model.captureOpen else { return }
+        guard !captureHere else { return }
         fireSonarPing()
     }
 
@@ -1905,9 +1906,9 @@ final class SeaView: SKView {
 
     override func keyDown(with event: NSEvent) {
         lastActive = clock
-        if event.keyCode == 53 && model.escapeCapture() { return }
+        if event.keyCode == 53 && model.escapeCapture(in: mode) { return }
         let mods = event.modifierFlags.intersection([.command, .control, .option])
-        if mods.isEmpty && event.keyCode == 49 && !event.isARepeat && !model.captureOpen {
+        if mods.isEmpty && event.keyCode == 49 && !event.isARepeat && !captureHere {
             fireSonarPing()
             return
         }
@@ -2254,7 +2255,7 @@ final class SeaView: SKView {
             }
         }
         let things = model.things
-        let lay = layoutIfNeeded(things, now: renderNow, liveNow: realNow, previewDays: previewDays, draft: model.draft)
+        let lay = layoutIfNeeded(things, now: renderNow, liveNow: realNow, previewDays: previewDays, draft: captureHere ? model.draft : nil)
         if needsDeepRebuild {
             // The Still Deep grew or shrank: the seabed and everything placed against it moves with it.
             needsDeepRebuild = false
@@ -2268,7 +2269,7 @@ final class SeaView: SKView {
             subHomed = true
             publishHatch()
         }
-        if model.captureOpen && mode == .popup && depthMode == .under && camAnim == nil { breach(playCue: false) }
+        if captureHere && mode == .popup && depthMode == .under && camAnim == nil { breach(playCue: false) }
         if let script = ScrollScript.shared { script.tick(scene: self, clock: clock) }
         updateCamera(dt)
         let targetStorm = CGFloat(lay.storm.values.max() ?? 0)
@@ -2278,7 +2279,7 @@ final class SeaView: SKView {
         // Diving submarine follows exploration depth smoothly (stays at classic shallow dock at the surface)
         let subTargetY: CGFloat
         if mode == .popup {
-            subTargetY = (depthMode == .under && !model.captureOpen)
+            subTargetY = (depthMode == .under && !captureHere)
                 ? min(bottomY - 58, max(subY, camY + H * 0.58))
                 : subY
         } else {
@@ -2299,12 +2300,12 @@ final class SeaView: SKView {
         let aim = headlampAim
         // In a scrolled chart, even while capture is open, dock in the clearest horizontal lane at subTargetY so the
         // open hatch never parks directly on top of a deep buoy.
-        let useClearLane = !model.captureOpen || (mode == .chart && camY > 12)
+        let useClearLane = !captureHere || (mode == .chart && camY > 12)
         let lane = useClearLane
             ? clearSubLane(aroundY: subTargetY, minX: subMinX, maxX: subMaxX, hullHalfW: subHalfW)
             : (homeX: dockX, patrolHalf: 0)
-        sub.update(clock: clock, dt: dt, docked: model.captureOpen, homeX: lane.homeX, homeY: subTargetY,
-                   patrolHalfWidth: model.captureOpen ? 0 : lane.patrolHalf, minX: subMinX, maxX: subMaxX,
+        sub.update(clock: clock, dt: dt, docked: captureHere, homeX: lane.homeX, homeY: subTargetY,
+                   patrolHalfWidth: captureHere ? 0 : lane.patrolHalf, minX: subMinX, maxX: subMaxX,
                    swellOffset: subSwellY, swellSlope: subSwellSlope,
                    depthFraction: subDepthFraction,
                    aimPoint: aim.point, followsBuoy: aim.followsBuoy,
@@ -2313,7 +2314,7 @@ final class SeaView: SKView {
         let subScale = abs(sub.xScale)
         let subRect = CGRect(x: sub.x - 42 * subScale, y: sub.y - 24 * subScale, width: 84 * subScale, height: 48 * subScale)
         var subOverlapsItem = false
-        if !model.captureOpen {
+        if !captureHere {
             for node in nodes.values where !node.leaving && !node.carried && !node.isHidden {
                 let bodyRect = CGRect(x: node.x - node.r - 4, y: node.y - node.r * 1.4, width: (node.r + 4) * 2, height: node.r * 2.4)
                 if subRect.intersects(bodyRect) || subRect.intersects(node.labelWorldRect()) {
@@ -2331,7 +2332,7 @@ final class SeaView: SKView {
         // In the full window chart, anchor the capture box to the submarine's rendered hatch lid in screen space;
         // in the popup, keep the steady surface dock anchor so opening from underwater never jumps after breaching.
         if mode == .chart {
-            if model.captureOpen {
+            if captureHere {
                 let lid = sub.hatchWorld
                 let liveHatch = CGPoint(x: lid.x, y: lid.y - camY)
                 if hypot(lastPublishedHatch.x - liveHatch.x, lastPublishedHatch.y - liveHatch.y) > 0.5 {
@@ -2384,7 +2385,7 @@ final class SeaView: SKView {
         let lens = sub.bowLensWorld
         let beamAng = sub.beamWorldAngle
         let beamRange = 175 * (1 + subDepthFraction * 0.72) * abs(sub.xScale)
-        let beamActive = sub.isBeamBright && !model.captureOpen
+        let beamActive = sub.isBeamBright && !captureHere
 
         for t in things {
             guard let node = nodes[t.id], !node.leaving else { continue }
@@ -2407,7 +2408,7 @@ final class SeaView: SKView {
             let subText: String = (isSelected || refreshSub) ? subLabel(t, up: up, now: renderNow) : node.cachedSubText
             let depthNorm: CGFloat = lay.depthNorm[t.id] ?? 0
             node.apply(t, up: up, r: r, depthNorm: depthNorm, nightSky: currentMood.isNight,
-                       selected: isSelected, expanded: !model.captureOpen && (isSelected || isHovered) && t.id != grabbedID,
+                       selected: isSelected, expanded: !captureHere && (isSelected || isHovered) && t.id != grabbedID,
                        maxLabelWidth: maxW, visibleWidth: usableWidth,
                        storm: storm, raining: raining, sub: subText, buoyTitle: lay.buoyTitles[t.id],
                        description: model.description(t.id))
@@ -2732,7 +2733,7 @@ final class SeaView: SKView {
         }
         let previewActive = mode == .chart && model.previewDaysOffset > 0.01
         let busy = clock - lastActive < 2.5 || grab != nil || camAnim != nil || abs(camV) > 2 || press > 1
-            || model.captureOpen || bird.state != .away || bottleBird.state != .away || bottleGrab != nil || revealing != nil || !frightGlow.isEmpty || nerves.values.contains { switch $0 { case .noticing, .fleeing: return true; default: return false } } || !carries.isEmpty || shakeAmount > 0.05
+            || captureHere || bird.state != .away || bottleBird.state != .away || bottleGrab != nil || revealing != nil || !frightGlow.isEmpty || nerves.values.contains { switch $0 { case .noticing, .fleeing: return true; default: return false } } || !carries.isEmpty || shakeAmount > 0.05
             || waterSurface.isActive || thermoclineBand.isActive
             || sonarFX.isActive || planktonWake.isActive || abs(sub.vy) > 18 || previewActive
             || nodes.count < model.things.count
@@ -2744,7 +2745,7 @@ final class SeaView: SKView {
     private func updateBottle(dt: TimeInterval, layout lay: Layout) {
         let tips = Tips.shared
         let held = bottleGrab?.moved == true
-        let want = mode == .popup && (tips.current != nil || bottleThrown) && (!model.captureOpen || held || bottleThrown)
+        let want = mode == .popup && (tips.current != nil || bottleThrown) && (!captureHere || held || bottleThrown)
         let targetAlpha: CGFloat = want ? 1 : 0
         if bottle.alpha != targetAlpha { bottle.alpha += (targetAlpha - bottle.alpha) * min(1, CGFloat(dt) * 5); if abs(bottle.alpha - targetAlpha) < 0.01 { bottle.alpha = targetAlpha } }
         // A bird is on its way with the bottle, or circling in for one held up in the sky.
@@ -2821,7 +2822,7 @@ final class SeaView: SKView {
 
     /// Pressed on the bottle: a click unrolls (or rolls up) the tip, a drag picks the bottle up.
     private func bottleGrabStart(_ p: CGPoint) -> Bool {
-        guard mode == .popup, bottleShowing, !bottleThrown, Tips.shared.current != nil, !model.captureOpen,
+        guard mode == .popup, bottleShowing, !bottleThrown, Tips.shared.current != nil, !captureHere,
               hypot(p.x - bottle.position.x, p.y + bottle.position.y) < 22 else { return false }
         bottlePerch.x = bottle.position.x; bottlePerch.y = -bottle.position.y
         bottleGrab = BottleGrab(start: pointer, offset: CGVector(dx: p.x - bottlePerch.x, dy: p.y - bottlePerch.y))
@@ -2941,12 +2942,12 @@ final class SeaView: SKView {
         guard !gaps.isEmpty else { return (dockX, 0) }
 
         // Prefer the widest open water lane (when capture is open, stay near sub.x if a wide gap fits; otherwise prefer dockX)
-        let preferX = model.captureOpen ? sub.x : dockX
+        let preferX = captureHere ? sub.x : dockX
         let best = gaps.max { a, b in
             let wa = a.1 - a.0, wb = b.1 - b.0
             let aFits = wa >= hullHalfW * 2.2, bFits = wb >= hullHalfW * 2.2
             if aFits != bFits { return !aFits && bFits }
-            if aFits && bFits && model.captureOpen {
+            if aFits && bFits && captureHere {
                 return abs((a.0 + a.1) / 2 - preferX) > abs((b.0 + b.1) / 2 - preferX)
             }
             if abs(wa - wb) > 16 { return wa < wb }
@@ -2959,7 +2960,7 @@ final class SeaView: SKView {
     }
 
     private func drawGhost(now: Date, layout lay: Layout) {
-        guard let draft = model.draft else { ghost?.removeFromParent(); ghost?.cloud.removeFromParent(); ghost = nil; return }
+        guard captureHere, let draft = model.draft else { ghost?.removeFromParent(); ghost?.cloud.removeFromParent(); ghost = nil; return }
         if ghost == nil || ghost?.kind != draft.kind {
             ghost?.removeFromParent(); ghost?.cloud.removeFromParent()
             let g = ThingNode(draft, scale: scaleK); g.searchFade = 0.48; g.alpha = 0.48; thingLayer.addChild(g); cloudLayer.addChild(g.cloud); ghost = g

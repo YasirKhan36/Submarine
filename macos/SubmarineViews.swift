@@ -302,11 +302,17 @@ import SwiftUI
         }
     }
 
+    func isCapturing(in mode: SeaScene.Mode) -> Bool { captureOpen && captureOwner == mode }
+
     func openCapture(_ mode: SeaScene.Mode = .popup) { selectedID = nil; captureOwner = mode; captureOpen = true }
 
+    func closeCapture(in mode: SeaScene.Mode) {
+        if isCapturing(in: mode) { captureOpen = false }
+    }
+
     // SwiftUI, the popup panel, and the SpriteKit view can each receive Escape.
-    @discardableResult func escapeCapture() -> Bool {
-        guard captureOpen else { return false }
+    @discardableResult func escapeCapture(in mode: SeaScene.Mode) -> Bool {
+        guard isCapturing(in: mode) else { return false }
         if captureCalendarOpen {
             withAnimation(.spring(response: 0.24)) { captureCalendarOpen = false }
         } else {
@@ -1243,7 +1249,7 @@ struct CapturePanel: View {
         .onChange(of: thing.kind) { applyDefaults() }
         .onChange(of: thing.due != nil) { applyDefaults() }
         .onKeyPress(.escape, action: handleEscapeKey)
-        .onExitCommand { model.escapeCapture() }
+        .onExitCommand { model.escapeCapture(in: mode) }
     }
 
     private func setKind(_ newKind: Kind) {
@@ -1446,7 +1452,7 @@ struct CapturePanel: View {
     }
 
     private func publish() {
-        guard model.captureOpen && model.captureOwner == mode else { return }
+        guard model.isCapturing(in: mode) else { return }
         model.captureState = .init(text: text, detail: detail, kind: kind, buoyancy: buoyancy,
                                    keepUp: keepUp, touched: touched, due: due, earlyDays: earlyDays,
                                    dateText: dateText, dateBad: dateBad, inlineDue: inlineDue,
@@ -1492,7 +1498,7 @@ struct CapturePanel: View {
     }
 
     private func handleEscapeKey() -> KeyPress.Result {
-        model.escapeCapture() ? .handled : .ignored
+        model.escapeCapture(in: mode) ? .handled : .ignored
     }
 }
 
@@ -1630,7 +1636,7 @@ struct HatchAnchored: View {
             let x = min(max(hatch.x, halfW + margin), max(halfW + margin, geo.size.width - halfW - margin))
             let maxBottom = max(topMargin + panelHeight, geo.size.height - margin)
             let bottomY = min(max(hatch.y - 6, topMargin + panelHeight), maxBottom)
-            if model.captureOpen && model.captureOwner == mode {
+            if model.isCapturing(in: mode) {
                 Color.clear
                     .frame(width: panelW, height: bottomY)
                     .allowsHitTesting(false)
@@ -1646,7 +1652,7 @@ struct HatchAnchored: View {
             }
         }
         .onPreferenceChange(PanelHeightKey.self) { if $0 > 0 { panelHeight = $0 } }
-        .animation(.spring(response: 0.38, dampingFraction: 0.72), value: model.captureOpen)
+        .animation(.spring(response: 0.38, dampingFraction: 0.72), value: model.isCapturing(in: mode))
     }
 }
 
@@ -1784,12 +1790,14 @@ struct PopupRoot: View {
                 UndoToast(model: model, shortcutEnabled: model.popupVisible).padding(.horizontal, 10).padding(.bottom, 14)
             }
             // A tip's card, unrolled above its bottle (the bottle itself floats in the sea scene).
-            if !model.captureOpen {
+            if !model.isCapturing(in: .popup) {
                 TipCard(tips: tips).animation(.spring(response: 0.32, dampingFraction: 0.8), value: tips.open)
             }
         }
         .frame(width: SeaScene.popupSize.width, height: SeaScene.popupSize.height)
-        .onChange(of: model.captureOpen) { if model.captureOpen { tips.done(.dropIn); tips.movedOn() } else { tips.evaluate(model) } }
+        .onChange(of: model.isCapturing(in: .popup)) { _, open in
+            if open { tips.done(.dropIn); tips.movedOn() } else { tips.evaluate(model) }
+        }
         .onChange(of: model.things.count) { tips.evaluate(model) }
         .clipShape(RoundedRectangle(cornerRadius: PopupRoot.cornerRadius))
         .overlay(
@@ -1893,7 +1901,7 @@ struct WindowRoot: View {
         .modifier(HintLayer())
         .preferredColorScheme(.dark)
         .frame(minWidth: 860, idealWidth: 1060, minHeight: 560, idealHeight: 680)
-        .onChange(of: model.windowTab) { if model.windowTab != .sea && model.captureOpen { model.captureOpen = false } }
+        .onChange(of: model.windowTab) { if model.windowTab != .sea { model.closeCapture(in: .chart) } }
     }
 }
 

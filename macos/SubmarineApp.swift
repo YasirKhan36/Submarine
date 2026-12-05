@@ -278,7 +278,7 @@ final class PopupPanel: NSPanel {
         if panel?.isVisible == true { Tips.shared.popupClosed() }
         panel?.orderOut(nil)
         model.popupVisible = false
-        model.captureOpen = false
+        model.closeCapture(in: .popup)
         item?.button?.highlight(false)
         removeOutsideClickMonitor()
     }
@@ -293,13 +293,13 @@ final class PopupPanel: NSPanel {
     }
 
     private func focusSeaView(in panel: NSPanel) {
-        guard !model.captureOpen else { return }
+        guard !model.isCapturing(in: .popup) else { return }
         panel.contentView?.layoutSubtreeIfNeeded()
         if let sea = findSeaView(in: panel.contentView) {
             panel.makeFirstResponder(sea)
         } else {
             DispatchQueue.main.async { [weak self, weak panel] in
-                guard let self, let panel, panel.isVisible, !self.model.captureOpen else { return }
+                guard let self, let panel, panel.isVisible, !self.model.isCapturing(in: .popup) else { return }
                 panel.contentView?.layoutSubtreeIfNeeded()
                 if let sea = self.findSeaView(in: panel.contentView) {
                     panel.makeFirstResponder(sea)
@@ -317,9 +317,9 @@ final class PopupPanel: NSPanel {
         panel.hasShadow = true
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         panel.hidesOnDeactivate = false
-        panel.onCancel = { [weak self] in self?.model.escapeCapture() ?? false }
+        panel.onCancel = { [weak self] in self?.model.escapeCapture(in: .popup) ?? false }
         panel.onKeyDown = { [weak self] event in
-            guard let self, !self.model.captureOpen else { return false }
+            guard let self, !self.model.isCapturing(in: .popup) else { return false }
             let mods = event.modifierFlags.intersection([.command, .control, .option])
             guard mods.isEmpty, event.charactersIgnoringModifiers?.lowercased() == "n" else { return false }
             self.model.openCapture()
@@ -339,6 +339,10 @@ final class PopupPanel: NSPanel {
     // MARK: full window
 
     @objc func showWindow() {
+        if model.isCapturing(in: .popup) {
+            model.showSeaTab()
+            model.openCapture(.chart)
+        }
         hidePanel()
         if window == nil {
             let w = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1060, height: 680),
@@ -397,7 +401,7 @@ final class PopupPanel: NSPanel {
         guard (notification.object as? NSWindow) == window else { return }
         model.flushPendingWrites()
         model.windowVisible = false
-        model.captureOpen = false
+        model.closeCapture(in: .chart)
         NSApp.setActivationPolicy(.accessory)
     }
 
