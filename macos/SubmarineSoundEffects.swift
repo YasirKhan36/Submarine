@@ -24,13 +24,13 @@ import Foundation
         }
 
         func volume(forTake take: Int) -> Float {
-            let gainDB: Double
+            let offsetDB: Double
             switch (self, take) {
-            case (.drop, 1), (.dive, 1): gainDB = -4
-            case (.drop, 2): gainDB = -2
-            default: gainDB = -3
+            case (.drop, 1), (.dive, 1): offsetDB = -1
+            case (.drop, 2): offsetDB = 1
+            default: offsetDB = 0
             }
-            return Float(pow(10, gainDB / 20))
+            return Float(pow(10, (-8 + offsetDB) / 20))
         }
 
         var repeatDelay: TimeInterval {
