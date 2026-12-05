@@ -522,15 +522,7 @@ struct StatusCallout: View {
         let staged = folder.appendingPathComponent(".Submarine-moving-\(UUID().uuidString).app")
         defer { try? fm.removeItem(at: staged) }
         try fm.copyItem(at: bundleURL, to: staged)
-        // Clear quarantine on the staged copy (matching LetsMove) so reopening from Applications does not
-        // trap the moved bundle under AppTranslocation. The user has already passed Gatekeeper to open us.
-        let xattr = Process()
-        xattr.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
-        xattr.arguments = ["-dr", "com.apple.quarantine", staged.path]
-        xattr.standardInput = FileHandle.nullDevice
-        xattr.standardOutput = FileHandle.nullDevice
-        xattr.standardError = FileHandle.nullDevice
-        if (try? xattr.run()) != nil { xattr.waitUntilExit() }
+        // Preserve quarantine attributes so macOS decides how to open the moved copy.
 
         // Quit any other running GUI Submarine instance (leaving `--mcp` connections alone) and wait for it to
         // flush and exit before replacing the bundle or reopening from Applications.

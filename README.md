@@ -26,20 +26,20 @@
 
 Most task apps turn into a long list of overdue items and folders you stop opening. Submarine keeps only what needs attention now on the surface. Everything else sinks, and floats back up on its own when its time comes: a few days before a deadline, or sooner or later depending on how much it matters to you. Undated ideas settle in the **Still Deep** below three months, where there is no clock, and drift there until you dive down to fetch them.
 
-Your sea lives in one local JSON file on your Mac. There is no account, no cloud sync, no telemetry, and nothing moves, completes, or reschedules itself behind your back.
+Your tasks and creatures live in a local JSON file on your Mac. Buoy stacks are saved alongside it. There is no account, cloud sync, or telemetry.
 
 ## Install
 
 Requires **macOS 14 (Sonoma) or newer** (Apple Silicon and Intel).
 
-1. [Download Submarine for Mac](https://github.com/YasirKhan36/Submarine/releases/download/v1.0.0/Submarine-v1.0.0-macos-universal.dmg).
+1. Download the Mac disk image from the [latest Submarine release](https://github.com/YasirKhan36/Submarine/releases/latest).
 2. Double-click the `.dmg` and drag **Submarine** onto **Applications**.
 3. Open **Submarine** from **Finder → Applications**. If macOS blocks it, click **Done**, then go to **System Settings → Privacy & Security → Open Anyway** and confirm **Open**.
 4. Click the submarine icon in your menu bar to open your sea.
 
 The first time it opens, a short welcome shows you where the icon lives and lets you choose launch-at-login and tips. A few one-time tips then drift by as messages in a bottle. Click one to read it, or throw it to the birds like a finished task; you can replay them anytime in **Settings**.
 
-Prefer Homebrew? `brew tap yasirkhan36/submarine https://github.com/YasirKhan36/Submarine && brew install --cask submarine`. The [installation guide](docs/install.md) has screenshots and help for Macs with a notch.
+Prefer Homebrew? `brew tap yasirkhan36/submarine https://github.com/YasirKhan36/Submarine && brew install --cask submarine`. The [installation guide](docs/install.md) covers first launch and updates, including the manual upgrade from v1.0.0.
 
 ## Daily use
 

@@ -1568,6 +1568,7 @@ struct WindowRoot: View {
     enum Tab: String, CaseIterable { case sea = "Sea", tides = "Tide Table", settled = "Recently settled", connections = "Connections", settings = "Settings" }
     @ObservedObject var model: SeaModel
     @ObservedObject var services: Services
+    @ObservedObject var updates: SubmarineUpdates
     @State private var hoveredTab: Tab?
     private var tab: Tab { model.windowTab }
 
@@ -1637,7 +1638,7 @@ struct WindowRoot: View {
                 case .tides: TideTable(model: model) { model.windowTab = .sea }
                 case .settled: RecentlySettled(model: model)
                 case .connections: ConnectionsPane(services: services)
-                case .settings: SettingsPane(model: model)
+                case .settings: SettingsPane(model: model, updates: updates)
                 }
             }
         }
@@ -2334,6 +2335,7 @@ struct TideTable: View {
 
 struct SettingsPane: View {
     @ObservedObject var model: SeaModel
+    @ObservedObject var updates: SubmarineUpdates
     @ObservedObject private var tips = Tips.shared
     @State private var launchAtLogin = LaunchAtLogin.isEnabled
     var body: some View {
@@ -2352,6 +2354,23 @@ struct SettingsPane: View {
                         Button("Show") { NSWorkspace.shared.activateFileViewerSelecting([model.store.url]) }
                     }
                     if let problem = model.problem { Text(problem).foregroundStyle(Ink.coral) }
+                }
+                card {
+                    HStack {
+                        Text("Submarine \(updates.version)")
+                        Spacer()
+                        if updates.isConfigured {
+                            Button("Check for Updates…") { updates.check() }
+                                .disabled(!updates.canCheck)
+                        } else {
+                            Link("View releases", destination: SubmarineUpdates.releasePage)
+                        }
+                    }
+                    if updates.isConfigured {
+                        Toggle("Check for updates automatically", isOn: Binding(
+                            get: { updates.checksAutomatically }, set: { updates.setChecksAutomatically($0) }
+                        ))
+                    }
                 }
                 card {
                     Text("Getting started").font(Ink.rounded(12, .semibold)).foregroundStyle(Ink.dim)
