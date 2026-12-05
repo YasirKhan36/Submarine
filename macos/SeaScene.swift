@@ -30,6 +30,57 @@ final class SeaView: SKView {
 }
 
 
+// A frame-local index. Entries retain the dictionary's iteration order so floating-point
+// force accumulation is identical to the original all-pairs pass.
+@MainActor private final class SpacingBands {
+    private let width: CGFloat = 128
+    let nodes: [ThingNode]
+    private var buckets: [Int: Set<Int>] = [:]
+    private var cells: [Int?]
+    private var indices: [UUID: Int] = [:]
+    private var unindexed = Set<Int>()
+    var maxRadius: CGFloat = 0
+
+    private func cell(_ y: CGFloat) -> Int? {
+        guard y.isFinite else { return nil }
+        return Int(exactly: floor(y / width))
+    }
+
+    init(_ nodes: [ThingNode]) {
+        self.nodes = nodes
+        cells = Array(repeating: nil, count: nodes.count)
+        for (i, node) in nodes.enumerated() {
+            indices[node.id] = i
+            maxRadius = max(maxRadius, node.r)
+            let c = cell(node.y)
+            cells[i] = c
+            if let c { buckets[c, default: []].insert(i) } else { unindexed.insert(i) }
+        }
+    }
+
+    func update(_ node: ThingNode) {
+        maxRadius = max(maxRadius, node.r)
+        guard let i = indices[node.id] else { return }
+        let next = cell(node.y), previous = cells[i]
+        guard next != previous else { return }
+        if let previous { buckets[previous]?.remove(i) } else { unindexed.remove(i) }
+        if let next { buckets[next, default: []].insert(i) } else { unindexed.insert(i) }
+        cells[i] = next
+    }
+
+    func nearby(_ node: ThingNode, bandHeight: CGFloat, scale: CGFloat) -> [ThingNode] {
+        // Label repulsion has a vertical band; body repulsion can reach farther.
+        let reach = max(bandHeight, node.r + maxRadius + 10 * scale)
+        guard reach.isFinite, let lo = cell(node.y - reach), let hi = cell(node.y + reach),
+              hi >= lo else { return nodes }
+        let (span, overflow) = hi.subtractingReportingOverflow(lo)
+        guard !overflow, span < 10_000 else { return nodes }
+        var found = unindexed
+        for c in lo...hi { if let bucket = buckets[c] { found.formUnion(bucket) } }
+        return found.sorted().map { nodes[$0] }
+    }
+}
+
 @MainActor final class SeaScene: SKScene {
     enum Mode {
         case popup, chart
@@ -2387,8 +2438,10 @@ final class SeaView: SKView {
         let beamRange = 175 * (1 + subDepthFraction * 0.72) * abs(sub.xScale)
         let beamActive = sub.isBeamBright && !captureHere
 
+        let spacingBands = SpacingBands(Array(nodes.values))
         for t in things {
             guard let node = nodes[t.id], !node.leaving else { continue }
+            defer { spacingBands.update(node) }
             let up = lay.isUp[t.id] ?? Sea.isUp(t, now: renderNow)
             let realUp = previewDays > 0.01 ? Sea.isUp(t, now: realNow) : up
             node.wasUp = realUp
@@ -2562,7 +2615,10 @@ final class SeaView: SKView {
             }
             // spacing: floats nudge sideways on the surface, everything underwater keeps label-aware distance
             let bandH: CGFloat = mode == .popup ? 46 : 36
-            for other in nodes.values where other !== node && !other.leaving && !other.carried {
+            spacingBands.maxRadius = max(spacingBands.maxRadius, node.r)
+            let neighbors: [ThingNode] = up ? (node.kind == .idea ? spacingBands.nodes : [])
+                : (under ? spacingBands.nearby(node, bandHeight: bandH, scale: scaleK) : [])
+            for other in neighbors where other !== node && !other.leaving && !other.carried {
                 let otherUp = lay.isUp[other.id] ?? other.wasUp
                 if node.kind == .task && up && other.kind == .task && otherUp {
                     // Surfaced buoys have assigned slots. Let the held buoy pass
