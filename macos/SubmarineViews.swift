@@ -166,8 +166,8 @@ import SwiftUI
     }
 
     /// Every change is a locked read-change-write of the shared file, so nothing an agent just wrote is lost.
-    private func apply(_ body: (inout SeaFile) -> Void, notify: Bool = true) {
-        guard !readOnly else { return }
+    @discardableResult private func apply(_ body: (inout SeaFile) -> Void, notify: Bool = true) -> Bool {
+        guard !readOnly else { return false }
         writeSoon?.cancel()
         writeSoon = nil
         let patches = pendingPatches
@@ -188,9 +188,11 @@ import SwiftUI
             }
             things = out.file.things; gone = out.file.gone; problem = nil
             if notify { onSeaChanged() }
+            return true
         } catch {
             if !patches.isEmpty { pendingPatches = patches }
             problem = "Couldn't save to \(store.url.path)"
+            return false
         }
     }
 
@@ -233,16 +235,26 @@ import SwiftUI
     /// Development aid only (see -HoldCapture): text the hatch starts with.
     var heldCaptureText: String?
 
-    func add(_ thing: Thing) {
+    @discardableResult func add(_ thing: Thing) -> Bool {
         arrivals[thing.id] = Arrival(external: false)
-        apply { $0.add(thing) }
+        let saved = apply { $0.add(thing) }
+        if !saved { arrivals.removeValue(forKey: thing.id) }
+        return saved
     }
 
-    func update(_ id: UUID, _ change: (inout Thing) -> Void) {
-        guard let current = things.first(where: { $0.id == id }) else { return }
+    @discardableResult func update(_ id: UUID, _ change: (inout Thing) -> Void) -> Bool {
+        guard let current = things.first(where: { $0.id == id }) else { return false }
         var copy = current; change(&copy)
-        guard copy != current else { return }
-        apply { $0.update(id, change) }
+        guard copy != current else { return false }
+        var changed = false
+        let saved = apply { file in
+            file.update(id) { thing in
+                let previous = thing
+                change(&thing)
+                changed = thing != previous
+            }
+        }
+        return saved && changed
     }
 
     /// Update in-memory state immediately for typing/fader dragging, debouncing the disk write.
@@ -260,11 +272,16 @@ import SwiftUI
     }
 
     func remove(_ id: UUID, how: Gone.How) {
-        guard let thing = things.first(where: { $0.id == id }) else { return }
+        guard things.contains(where: { $0.id == id }) else { return }
+        var removed: Thing?
+        guard apply({ removed = $0.remove(id, how: how) }), let thing = removed else { return }
         lastGone = LastGone(thing: thing, how: how)
         if selectedID == id { selectedID = nil }
-        apply { $0.remove(id, how: how) }
-        if how == .settled { NotificationCenter.default.post(name: Tips.didSettle, object: nil) }
+        if how == .settled {
+            // A delayed settle can finish after the popup has closed.
+            if popupVisible || (windowVisible && NSApp.isActive) { SoundEffects.shared.play(.settle) }
+            NotificationCenter.default.post(name: Tips.didSettle, object: nil)
+        }
         clearGone?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.lastGone = nil }
         clearGone = work
@@ -1181,8 +1198,7 @@ struct CapturePanel: View {
         t.id = UUID(); t.sunkAt = .now; t.created = .now; t.updated = .now
         draftID = UUID()
         model.draft = nil
-        model.add(t)
-        if model.problem == nil { SoundEffects.shared.play(.drop) }
+        if model.add(t) { SoundEffects.shared.play(.drop) }
         text = ""; parsed = Capture.parse(""); due = nil; dateText = ""; dateBad = false; earlyDays = nil; showWeather = false; showCalendar = false; touched = false; applyDefaults()
         withAnimation(.spring(response: 0.3)) { model.captureOpen = false }
     }

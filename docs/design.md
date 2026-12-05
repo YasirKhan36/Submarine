@@ -61,6 +61,24 @@ Settled and drifted things are removed from the sea file. Undo is available for 
   - **Tide Table:** what surfaces when.
   - **Settings.**
 
+## Interaction sound
+
+Sound effects are off by default. The welcome and Settings switches share one preference. Enabling it plays the capture cue as a sample. The sea's sounds reinforce the movement or material people can already see. Short differences in texture and pitch give each action a character at similar listening levels. [The SonicFinder](https://researchportal.northumbria.ac.uk/en/publications/the-sonicfinder-an-interface-that-uses-auditory-icons/), [Guidelines for the Creation of Earcons](https://www.dcs.gla.ac.uk/~stephen/earcon_guidelines.shtml)
+
+| Moment | Cue | When it plays |
+|---|---|---|
+| Capture | Rounded water drop, 146 ms | The hatch has saved the task or creature. |
+| Settle | Air and a warm wooden resonance, 244 ms | The task has left the sea after a successful save, whether settled with the button or the bird. |
+| Bring a creature or task up | Rising water resonance, 224 ms | A haul to the submarine or the transformation from creature to task has saved. |
+| Dive | Muffled displacement, 292 ms | A scroll pushes the submarine through the surface. |
+| Sonar | Rounded ping with a damped echo, 310 ms | A manual sweep starts. Repeated pings are spaced at least 750 ms apart. |
+
+Typing, ordinary scrolling, drag motion and its edge scrolling, letting things drift, scheduled surfacing, and arrivals from outside the app are silent. When cues coincide, a saved action can fade out a navigation sound so its feedback lands on time. Turning the preference off stops any cue in progress.
+
+A listening study should compare sound on and off over repeated sessions, with capture and settling at their normal frequency. Listen through both laptop speakers and headphones. Look for reassurance after capture, a sense of release after settling, and the point at which either becomes distracting. Include a quick sonar-to-settle sequence, a long quiet stretch, and a session with VoiceOver. Every action should remain understandable by its on-screen feedback. [Apple accessibility guidance](https://developer.apple.com/design/human-interface-guidelines/accessibility)
+
+To adjust the palette, run `python3 macos/scripts/generate-sounds.py`. The script uses the Python standard library. The app bundles the resulting WAV files.
+
 ## Art
 
 All sea artwork is generated procedurally at Retina (`@2x`) resolution with CoreGraphics in `SeaArt.swift` (`Art`) — no external bitmap assets — paired with matching nautical field-glass chrome and custom canvas emblems in `SubmarineViews.swift`.

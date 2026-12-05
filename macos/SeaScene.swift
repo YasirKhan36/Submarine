@@ -1005,11 +1005,11 @@ final class SeaView: SKView {
         }
     }
 
-    private func plunge() {
+    private func plunge(playCue: Bool = true) {
         camAnim = (camY, camTopUnder + 30, clock, 0.55, true); press = 0; depthMode = .under
         if !dived { dived = true; UserDefaults.standard.set(true, forKey: "hasDived") }
         NotificationCenter.default.post(name: Tips.didDive, object: nil)
-        SoundEffects.shared.play(.dive)
+        if playCue { SoundEffects.shared.play(.dive) }
         waterSurface.heave(power: 135)
         splash(at: W / 2, power: 520); shake(7); bubbles(at: CGPoint(x: W / 2, y: waterY + 40), count: 38, spread: 280)
     }
@@ -1300,7 +1300,7 @@ final class SeaView: SKView {
 
         bubbles(at: CGPoint(x: node.x, y: node.y), count: 14, spread: 18)
         planktonWake.spawn(at: CGPoint(x: node.x, y: node.y), velocity: CGVector(dx: 0, dy: -90), count: 6)
-        model.update(node.id) { Sea.surface(&$0) }
+        if model.update(node.id, { Sea.surface(&$0) }) { SoundEffects.shared.play(.lift) }
         node.traveling = true
         node.hauling = true
         node.travelStart = clock
@@ -1321,7 +1321,7 @@ final class SeaView: SKView {
         if node.kind == .idea { nerves[node.id] = .caught(since: clock) }   // ...and, just let go of, it stays put a moment
         if node.kind == .idea && y < waterY - 4 {
             NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
-            model.update(node.id) { $0.kind = .task; Sea.surface(&$0) }
+            if model.update(node.id, { $0.kind = .task; Sea.surface(&$0) }) { SoundEffects.shared.play(.lift) }
             node.vy = -200
             metamorphosisBurst(at: CGPoint(x: node.x, y: waterY))
             waterSurface.impulse(atWorldX: node.x, velocity: -195, radius: 34)
@@ -2256,7 +2256,7 @@ final class SeaView: SKView {
         if let grab, grab.moved, camAnim == nil {
             // Dragging near an edge pulls the view along, through the surface if needed.
             if pointer.y > H - dockHeight - 30 {
-                if depthMode == .above { press += 900 * dt; if press > plungeAt { plunge() } } else { camV += 900 * dt }
+                if depthMode == .above { press += 900 * dt; if press > plungeAt { plunge(playCue: false) } } else { camV += 900 * dt }
             } else if pointer.y < 44 && depthMode == .under {
                 if camY <= camTopUnder + 2 { press += 900 * dt; if press > breachAt { breach() } } else { camV -= 900 * dt }
             }
