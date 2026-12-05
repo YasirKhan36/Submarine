@@ -3,7 +3,7 @@ import Combine
 import Foundation
 
 @MainActor final class SoundEffects: ObservableObject {
-    enum Cue: String {
+    enum Cue: String, CaseIterable {
         case drop, settle, drift, restore, lift, sink, dive, emerge, sonar
 
         var priority: Int {
@@ -65,6 +65,7 @@ import Foundation
     private let preferenceKey = "soundEffectsEnabled"
     private var current: (cue: Cue, player: AVAudioPlayer)?
     private var fadingPlayer: AVAudioPlayer?
+    private var players: [Cue: [AVAudioPlayer]] = [:]
     private var lastPlayed: [Cue: (time: TimeInterval, take: Int)] = [:]
 
     @Published var enabled: Bool {
@@ -72,6 +73,7 @@ import Foundation
             guard enabled != oldValue else { return }
             defaults.set(enabled, forKey: preferenceKey)
             if enabled {
+                preparePlayers()
                 play(.drop)
             } else {
                 current?.player.stop()
@@ -83,7 +85,25 @@ import Foundation
         }
     }
 
-    private init() { enabled = defaults.bool(forKey: preferenceKey) }
+    private init() {
+        enabled = defaults.bool(forKey: preferenceKey)
+        if enabled { preparePlayers() }
+    }
+
+    private func preparePlayers() {
+        guard players.isEmpty else { return }
+        for cue in Cue.allCases {
+            var takes: [AVAudioPlayer] = []
+            for take in 0..<cue.takeCount {
+                let name = take == 0 ? cue.rawValue : "\(cue.rawValue)-\(take + 1)"
+                guard let url = Bundle.main.url(forResource: name, withExtension: "wav", subdirectory: "Sounds"),
+                      let player = try? AVAudioPlayer(contentsOf: url) else { break }
+                player.prepareToPlay()
+                takes.append(player)
+            }
+            players[cue] = takes
+        }
+    }
 
     func play(_ cue: Cue) {
         guard enabled else { return }
@@ -96,11 +116,12 @@ import Foundation
            cue.priority <= latest.key.priority,
            !cue.reverses(latest.key) { return }
         let take = previous.map { ($0.take + 1) % cue.takeCount } ?? 0
-        let name = take == 0 ? cue.rawValue : "\(cue.rawValue)-\(take + 1)"
         let playing = current.flatMap { $0.player.isPlaying ? $0 : nil }
         guard playing.map({ cue.canReplace($0.cue) }) ?? true,
-              let url = Bundle.main.url(forResource: name, withExtension: "wav", subdirectory: "Sounds"),
-              let next = try? AVAudioPlayer(contentsOf: url) else { return }
+              let takes = players[cue], take < takes.count else { return }
+        let next = takes[take]
+        if fadingPlayer === next { fadingPlayer?.stop(); fadingPlayer = nil }
+        next.currentTime = 0
         next.volume = cue.volume(forTake: take)
         guard next.play() else { return }
 

@@ -5,6 +5,8 @@ Requires Swift 6 from Xcode 16 or the Command Line Tools. There is no Xcode proj
 | File | What's in it |
 |---|---|
 | `macos/SubmarineCore.swift` | The model, placement rules (`Sea`), wording (`Say`), quick-capture parsing, the JSON store, and the command line. Foundation only. |
+| `macos/version.env` | Version and build number used by the app and release scripts. |
+| `macos/Descriptions.swift` | Persistent descriptions stored separately from longer details. |
 | `macos/BuoyStacks.swift` | Persistent pair links and locked pair operations alongside the v2 sea file. |
 | `macos/BuoyLayout.swift` | Measured surface titles and their rendering, pair slots, and handle geometry. |
 | `macos/StackRig.swift` | The steel cradle under a stacked pair: its geometry, artwork, and catch animation. |

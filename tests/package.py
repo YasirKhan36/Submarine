@@ -35,10 +35,8 @@ def sha256_file(path: Path) -> str:
 
 
 def bundle_setting(key):
-    text = (REPO_ROOT / "macos" / "build.sh").read_text(encoding="utf-8")
-    m = re.search(rf"<key>{re.escape(key)}</key><string>([^<]+)</string>", text)
-    assert m, f"Could not find {key} in macos/build.sh"
-    return m.group(1)
+    values = dict(line.split("=", 1) for line in (REPO_ROOT / "macos" / "version.env").read_text().splitlines())
+    return values[{"CFBundleShortVersionString": "SUBMARINE_VERSION", "CFBundleVersion": "SUBMARINE_BUILD"}[key]]
 
 
 def attach_dmg(dmg_path: Path):

@@ -3,6 +3,8 @@ set -euo pipefail
 caller_pwd="$PWD"
 script_dir="$(cd "$(dirname "$0")" && pwd -P)"
 
+source "$script_dir/version.env"
+
 universal=false
 sparkle=false
 while [[ "${1:-}" == --* ]]; do
@@ -68,8 +70,8 @@ cat > "$staged/Contents/Info.plist" <<PLIST
     <key>CFBundleName</key><string>Submarine</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleVersion</key><string>6</string>
-    <key>CFBundleShortVersionString</key><string>1.0.2</string>
+    <key>CFBundleVersion</key><string>$SUBMARINE_BUILD</string>
+    <key>CFBundleShortVersionString</key><string>$SUBMARINE_VERSION</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>
     <key>NSCalendarsFullAccessUsageDescription</key><string>Submarine puts tasks with deadlines in the calendar you choose, with an alert when they surface.</string>

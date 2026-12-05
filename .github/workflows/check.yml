@@ -31,6 +31,9 @@ jobs:
         run: python3 tests/smoke.py ".build/Submarine.app/Contents/MacOS/submarine"
       - name: Agents, Recently settled, and connections
         run: python3 tests/bridge.py ".build/Submarine.app/Contents/MacOS/submarine"
+      - name: Release build floor
+        if: matrix.runner == 'macos-15'
+        run: python3 tests/build_floor.py
       - name: Signed feed and archive fixtures
         if: matrix.runner == 'macos-15'
         run: python3 tests/package.py --sparkle-fixtures-only

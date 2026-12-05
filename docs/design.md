@@ -21,9 +21,9 @@ From those, `Sea` in `SubmarineCore.swift` works out one date, **when it surface
 
 Something is **up** (on the surface, "think about it now") when it's pinned or its date has passed. Nothing ever sinks again on its own.
 
-**Depth** above the **thermocline** is the time until it surfaces, on a log scale from tomorrow down to three months, so tomorrow and next week sit clearly apart near the top. Below the thermocline is the **Still Deep**, where time stops mattering: the home for things with no date. There, depth is only buoyancy (lighter rests higher), and the Still Deep grows taller with what's in it, so years of ideas never pile up. Deadlines more than three months off wait at the mooring at the top of the Still Deep and cross the thermocline when they're three months away. The bands are named Surface, Shallows (under a week), Twilight (under a month), Midnight (under three months) and the Still Deep. No names, rulers or lines are drawn in the water; depth reads from the light.
+**Depth** above the **thermocline** is the time until it surfaces, on a log scale from tomorrow down to three months, so tomorrow and next week sit clearly apart near the top. Below the thermocline is the **Still Deep**, where time stops mattering: the home for things with no date. There, depth is only buoyancy (lighter rests higher), and the Still Deep grows taller with what's in it, so years of ideas never pile up. Deadlines more than three months off wait at the mooring at the top of the Still Deep and cross the thermocline when they're three months away. The bands are named Surface, Shallows (under a week), Twilight (under a month), Midnight (under three months) and the Still Deep. Titles appear beside items, and a depth ruler marks the water.
 
-**Size** is buoyancy, everywhere. More buoyant things also rise faster when the submarine releases them.
+Buoys are a uniform size. More buoyant things rise faster when the submarine releases them.
 
 **Defaults when you drop something in:** a plain task floats on the surface now; a creature with no date sinks to the Still Deep (buoyancy 0.18) and rests there; a creature or task with a deadline sinks until its lead time before the deadline. Once you move the fader, the defaults stop changing.
 
@@ -51,10 +51,10 @@ Each task keeps its own date, buoyancy and surfacing time. When either task is b
 |---|---|---|
 | A task | Task | a buoy |
 | An idea | Creature | a glowing creature; in the Still Deep it wanders inside its own random reach and now and then pops a little higher before sinking back (purely visual, never saved) |
-| A curious idea | Floater | a creature one buoyancy step above the Still Deep (0.2 to 0.25): timeless like the Still Deep, but it wanders up as high as two weeks deep. Only one floater makes an outing at a time. Above the thermocline it stops, flashes once and darts down when approached. A quick click catches it and gives it at least a minute before its next outing. Outings and cooldowns live in the app session. |
+| A curious idea | Floater | a creature one buoyancy step above the Still Deep (0.2 to 0.25): timeless like the Still Deep, but it wanders up as high as two weeks deep. Only one floater makes an outing at a time. Above the thermocline it stops, flashes once and darts down when approached. A quick click catches it and gives it at least a minute before its next outing. Outing timing uses watched time in the app session; catch counts persist across launches and expire after a day. |
 | Now | Surface (in Daylight) | on the water |
 | Later | The Deep | under the water |
-| How much it matters | Buoyancy | how big it is, how fast it rises, how soon it comes back |
+| How much it matters | Buoyancy | how fast it rises and how soon it comes back |
 | A deadline | Deadline (the calendar button) | a cloud overhead that darkens and rains as the date gets closer |
 | Finish a task | Settle | a bird carries it away |
 | Let something go unfinished | Let drift | it drifts off the edge |

@@ -16,6 +16,7 @@ distribution=false
 test_distribution=false
 bootstrap=false
 requested_build=""
+previous_build=""
 test_feed=""
 test_key=""
 test_previous_feed=""
@@ -38,6 +39,7 @@ Options:
   --out DIR          Output directory (default: dist/)
   --version X.Y.Z    Assert the bundle version matches X.Y.Z (leading v allowed)
   --build-number N   Assert CFBundleVersion is N
+  --previous-build N Additional known published build floor
   --distribution    Build the signed production feed and universal candidate
   --bootstrap       Explicit first signed feed (production only while v1.0.0 is latest)
   --notes PATH      Plain-text release notes to embed in the signed feed
@@ -79,10 +81,11 @@ while [[ $# -gt 0 ]]; do
             bootstrap=true
             shift
             ;;
-        --build-number|--test-feed|--test-key|--test-previous-feed|--notes)
+        --build-number|--previous-build|--test-feed|--test-key|--test-previous-feed|--notes)
             if [[ $# -lt 2 ]]; then printf 'Missing value for %s\n' "$1" >&2; exit 1; fi
             case "$1" in
                 --build-number) requested_build="$2" ;;
+                --previous-build) previous_build="$2" ;;
                 --test-feed) test_feed="$2" ;;
                 --test-key) test_key="$2" ;;
                 --test-previous-feed) test_previous_feed="$2" ;;
@@ -128,11 +131,8 @@ if [[ "$cask_out" != /* ]]; then
     cask_out="$caller_pwd/$cask_out"
 fi
 
-bundle_version="$(sed -n 's/.*CFBundleShortVersionString.*<string>\([^<]*\)<\/string>.*/\1/p' "$script_dir/build.sh" | head -n 1)"
-if [[ -z "$bundle_version" ]]; then
-    printf 'Could not read CFBundleShortVersionString from macos/build.sh\n' >&2
-    exit 1
-fi
+source "$script_dir/version.env"
+bundle_version="$SUBMARINE_VERSION"
 
 version="$bundle_version"
 if [[ -n "$requested_version" ]]; then
@@ -152,6 +152,9 @@ if [[ -n "$requested_build" && ! "$requested_build" =~ ^[1-9][0-9]*$ ]]; then
     printf 'Build number must be a positive integer.\n' >&2
     exit 1
 fi
+if [[ -n "$previous_build" && ! "$previous_build" =~ ^[1-9][0-9]*$ ]]; then
+    printf 'Previous build must be a positive integer.\n' >&2; exit 1
+fi
 if [[ "$test_distribution" == true ]]; then
     if [[ "$explicit_out" == false || -z "$test_feed" || ! -f "$test_key" ||
           ( "$bootstrap" == false && -z "$test_previous_feed" ) ||
@@ -166,9 +169,15 @@ elif [[ -n "$test_key" || -n "$test_feed" || -n "$test_previous_feed" ]]; then
 fi
 
 if [[ "$distribution" == true ]]; then
+    if [[ -n "$requested_build" && "$requested_build" != "$SUBMARINE_BUILD" ]]; then
+        printf 'Requested build %s does not match macos/version.env (%s).\n' "$requested_build" "$SUBMARINE_BUILD" >&2; exit 1
+    fi
     if [[ "$fast" == true || -z "$requested_version" || -z "$requested_build" || -z "${SUBMARINE_SPARKLE_PUBLIC_KEY:-}" ]]; then
         printf 'Signed candidates require a universal build, --version, --build-number and SUBMARINE_SPARKLE_PUBLIC_KEY.\n' >&2
         exit 1
+    fi
+    if [[ "$test_distribution" == false ]]; then
+        python3 "$script_dir/package/build-floor.py" "$repo_root" "$requested_build" ${previous_build:+"$previous_build"}
     fi
     export SUBMARINE_UPDATE_FEED_URL="https://github.com/$repo/releases/latest/download/appcast.xml"
     if [[ "$test_distribution" == true ]]; then export SUBMARINE_UPDATE_FEED_URL="$test_feed"; fi

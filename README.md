@@ -74,13 +74,17 @@ The sidebar also holds **Tide Table** (a chronological list of what surfaces whe
 
 ## How the sea works
 
+Nothing moves, completes, or reschedules itself behind your back.
+
 Every item stores what you told Submarine about it (whether it's a task or a creature, its buoyancy, and optionally a deadline and lead time) instead of a fixed depth. Submarine places it from those choices and the clock.
 
 - **Surface:** What you should think about now. A storm cloud gathers over any task with a deadline, darkening as the date gets closer and raining once it is due tomorrow or sooner. Undated surface tasks sit under clear sky. Nothing sinks back down on its own once it surfaces.
-- **Rising water (tomorrow to three months):** Things coming back later sit on a log depth scale (Shallows, Twilight, Midnight) so tomorrow and next week keep clear separation near the top. Higher buoyancy makes an item larger, brings undated items back sooner (from a day out to three months), and gives dated items a longer default lead time.
+- **Rising water (tomorrow to three months):** Things coming back later sit on a log depth scale (Shallows, Twilight, Midnight) so tomorrow and next week keep clear separation near the top. Higher buoyancy brings undated items back sooner (from a day out to three months), and gives dated items a longer default lead time.
 - **The Still Deep (below three months):** Below the thermocline, time stops. Undated creatures rest here by default and wander until you go get them (dated creatures follow their deadline like tasks). Deadlines more than three months out wait at the top of the Still Deep and cross the thermocline when they come within three months.
 - **Floaters:** Set a creature's buoyancy one step above the Still Deep and it becomes a floater, a curious creature that wanders up as high as two weeks deep to look around. Floaters are shy: come too close and they dash back down. Quick hands can still catch one.
 - **Dragging updates the item:** Drag a buoy or creature deeper or shallower and Submarine updates its buoyancy (or how early it surfaces before a deadline) to match where you dropped it. Drag a creature up through the surface and it becomes a task.
+
+Quiet sound effects are optional and off by default.
 
 ## Agents and calendar
 
@@ -100,14 +104,14 @@ Say you ask Codex or Claude: *"Flesh out my Kyoto photo zine idea with a rough p
 <details>
 <summary>Does anything leave my Mac?</summary>
 
-Submarine itself makes no network requests, has no account system, and collects no telemetry. Your sea lives in `~/Library/Application Support/Submarine/sea.json` and your preferences in `~/Library/Preferences/local.submarine.plist`. If you turn on Calendar mirroring or connect an AI agent, Apple Calendar or that agent app handles its own calendar sync or model calls.
+Submarine has no account system and collects no telemetry. Updater-enabled releases check GitHub for updates. Your sea lives in `~/Library/Application Support/Submarine/sea.json` and your preferences in `~/Library/Preferences/local.submarine.plist`. If you turn on Calendar mirroring or connect an AI agent, Apple Calendar or that agent app handles its own calendar sync or model calls.
 
 </details>
 
 <details>
 <summary>How do updates work, and is there sync across Macs?</summary>
 
-Submarine has no built-in updater or cloud sync. To update, replace the app from the latest `.dmg`, run `brew upgrade --cask submarine`, or rebuild from source. Your `sea.json` stays in its existing folder. Submarine is Mac-only.
+Updater-enabled releases check for and download updates in the background, then install them on restart or quit. You can also check for updates in Settings. Version 1.0.0 requires a manual upgrade; see the [installation guide](docs/install.md). Submarine has no cloud sync and is Mac-only.
 
 </details>
 

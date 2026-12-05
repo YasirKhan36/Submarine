@@ -64,7 +64,7 @@ Building on your own Mac signs the app locally, so macOS will open it straight a
 Your sea and preferences are stored separately from the app. Replacing the app preserves them.
 
 - **From v1.0.0** — Quit Submarine, open the newer release’s DMG, drag the app to **Applications**, and choose **Replace**. Homebrew users can run `brew update && brew upgrade --cask submarine` once that release is available in the tap.
-- **From a release with in-app updates** — Choose **Submarine → Check for Updates…** or use the button in **Settings**. Sparkle verifies the feed and download. Confirm **Install Update**, then **Install and Relaunch**. The **Check for updates automatically** setting controls periodic checks and is on by default. Checks request release information from GitHub and send no sea contents or task activity.
+- **From a release with in-app updates** — Choose **Submarine → Check for Updates…** or use the button in **Settings**. Sparkle verifies the feed and download. Confirm **Install Update**, then **Install and Relaunch**. Automatic checks are on by default; updates download in the background and install on restart or the next quit. The **Check for updates automatically** setting controls periodic checks. Checks request release information from GitHub and send no sea contents or task activity.
 - **Homebrew** — The explicit upgrade command still works with updater-enabled releases. Homebrew can list the version it installed separately from the version in **Submarine → Settings**.
 - **From source** — Run `git pull && bash macos/install.sh`. Ordinary source builds use the release link in Settings.
 

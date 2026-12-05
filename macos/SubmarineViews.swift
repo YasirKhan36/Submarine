@@ -646,35 +646,6 @@ struct KindMark: View {
     }
 }
 
-/// Task | Idea as a warm two-position switch. Outer radius 8 = inner 6 + padding 2,
-/// matching CapturePanel's corner controls (8 + padding 8 = 16).
-/// A property in the hatch, the way a page shows one: an icon and a word, no box. It lights up only under the pointer.
-struct QuietChip<Mark: View>: View {
-    let symbol: String?
-    let label: String
-    var tint: Color = Ink.ivory
-    var help: String = ""
-    @ViewBuilder var mark: () -> Mark
-    let action: () -> Void
-    @State private var hovering = false
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                if let symbol { Image(systemName: symbol).font(.system(size: 10.5, weight: .semibold)) }
-                mark()
-                Text(label).font(Ink.rounded(11.5, .semibold)).lineLimit(1).fixedSize()
-            }
-            .foregroundStyle(tint)
-            .padding(.horizontal, 7).frame(height: 24)
-            .background(Ink.ivory.opacity(hovering ? 0.07 : 0), in: RoundedRectangle(cornerRadius: 6))
-            .contentShape(RoundedRectangle(cornerRadius: 6))
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
-        .help(help)
-    }
-}
-
 /// Task | Creature as one joined switch inside the capture rail: both words always showing, the chosen one filled
 /// in its own colour, the fill sliding between them.
 struct RailKindSwitch: View {
@@ -703,68 +674,6 @@ struct RailKindSwitch: View {
             }
         }
         .help("Tasks are things to do. Creatures are ideas. Tab switches.")
-    }
-}
-
-/// Task and Creature side by side as words: the one it is lights up in its own colour, the other waits, dimmed.
-struct QuietKindPicker: View {
-    @Binding var kind: Kind
-    @State private var hovered: Kind?
-    var body: some View {
-        HStack(spacing: 2) {
-            ForEach(Kind.allCases) { k in
-                let active = kind == k
-                let tint = k == .task ? Ink.brass : Ink.bloom
-                Button { withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) { kind = k } } label: {
-                    HStack(spacing: 4) {
-                        KindMark(kind: k, color: active ? tint : Ink.dim)
-                        Text(k.label).font(Ink.rounded(11.5, .semibold)).lineLimit(1).fixedSize()
-                    }
-                    .foregroundStyle(active ? tint : (hovered == k ? Ink.ivory.opacity(0.8) : Ink.dim))
-                    .padding(.horizontal, 7).frame(height: 24)
-                    .background(active ? tint.opacity(0.13) : Ink.ivory.opacity(hovered == k ? 0.06 : 0), in: RoundedRectangle(cornerRadius: 6))
-                    .contentShape(RoundedRectangle(cornerRadius: 6))
-                }
-                .buttonStyle(.plain)
-                .onHover { inside in hovered = inside ? k : (hovered == k ? nil : hovered) }
-            }
-        }
-        .help("Tasks are things to do. Creatures are ideas. Tab switches.")
-    }
-}
-
-struct KindRocker: View {
-    @Binding var kind: Kind
-    var explain = false
-    var body: some View {
-        HStack(spacing: 0) {
-            ForEach(Kind.allCases) { k in
-                let active = kind == k
-                Button { withAnimation(.spring(response: 0.25, dampingFraction: 0.7)) { kind = k } } label: {
-                    HStack(spacing: 4) {
-                        KindMark(kind: k, color: active ? Ink.buttonText : Ink.dim)
-                        Text(k.label).font(Ink.rounded(11, .semibold)).lineLimit(1).fixedSize()
-                    }
-                    .padding(.horizontal, 7).frame(height: 22)
-                    .foregroundStyle(active ? Ink.buttonText : Ink.dim)
-                    .background(active ? AnyShapeStyle(k == .task ? Ink.brass : Ink.bloom) : AnyShapeStyle(Color.clear), in: RoundedRectangle(cornerRadius: 6))
-                }.buttonStyle(.plain)
-            }
-        }
-        .padding(2).background(Ink.card, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Ink.hairline))
-        .modifier(KindRockerHelp(explain: explain))
-    }
-}
-
-private struct KindRockerHelp: ViewModifier {
-    let explain: Bool
-    func body(content: Content) -> some View {
-        if explain {
-            content.hint("Tasks are things to do. Creatures are ideas.")
-        } else {
-            content.help("Tab switches")
-        }
     }
 }
 
@@ -2207,7 +2116,7 @@ struct DiveSpec: View {
                                 .focused($descriptionFocused)
                                 .onSubmit { descriptionFocused = false; model.flushPendingWrites() }
                                 .hint("One line under the title, shown when you click it in the sea.")
-                            KindRocker(kind: binding(t, \.kind), explain: true)
+                            RailKindSwitch(kind: binding(t, \.kind))
                         }
                     }
                     if let source = t.source, !source.isEmpty {
