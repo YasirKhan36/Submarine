@@ -1,12 +1,15 @@
 """Build and verify Submarine's DMG installer, release artifacts, Homebrew cask, and safe uninstall."""
 
+import argparse
 import hashlib
+import importlib.util
 import os
 import plistlib
 import re
 import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -31,10 +34,10 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def bundle_version() -> str:
+def bundle_setting(key):
     text = (REPO_ROOT / "macos" / "build.sh").read_text(encoding="utf-8")
-    m = re.search(r"CFBundleShortVersionString</key><string>([^<]+)</string>", text)
-    assert m, "Could not find CFBundleShortVersionString in macos/build.sh"
+    m = re.search(rf"<key>{re.escape(key)}</key><string>([^<]+)</string>", text)
+    assert m, f"Could not find {key} in macos/build.sh"
     return m.group(1)
 
 
@@ -118,7 +121,7 @@ def verify_dmg(dmg_path: Path, throwaway_home: Path):
 
 
 def verify_release_and_cask(tmp: Path):
-    ver = bundle_version()
+    ver = bundle_setting("CFBundleShortVersionString")
     dist_dir = tmp / "dist"
     cask_out = tmp / "submarine.rb"
     run(
@@ -196,9 +199,8 @@ def verify_release_and_cask(tmp: Path):
     assert refused_link.returncode != 0 and (install_target / "Submarine.app").is_symlink(), refused_link.stderr
     print("PASS: install.sh --to --uninstall removes Submarine.app and refuses foreign apps or symlinks")
 
-    # Verify AppMover moves a copy with quarantine metadata into an empty temp target, strips quarantine
-    # recursively, and never touches host preferences, user data, or Bin. Tagging a non-executable resource
-    # inside the bundle tests recursive xattr stripping without triggering a macOS Gatekeeper UI dialog.
+    # A quarantined resource checks the moved copy comes out clean (so it never runs translocated, where Sparkle
+    # can't update it) without opening a quarantined bundle or changing system Gatekeeper policy.
     move_source = tmp / "move-src" / "Submarine.app"
     move_source.parent.mkdir()
     run(["ditto", str(dist_dir / "Submarine.app"), str(move_source)])
@@ -228,19 +230,102 @@ def verify_release_and_cask(tmp: Path):
     run(["codesign", "--verify", "--strict", str(moved_app)])
     moved_icon = moved_app / "Contents" / "Resources" / "AppIcon.icns"
     qcheck = run(["/usr/bin/xattr", "-p", "com.apple.quarantine", str(moved_icon)], check=False)
-    assert qcheck.returncode != 0, f"AppMover left com.apple.quarantine on moved bundle: {qcheck.stdout}"
+    assert qcheck.returncode != 0, f"moved copy is still quarantined: {qcheck.stdout}"
     leftovers = [p for p in move_target.iterdir() if p.name.startswith(".Submarine-moving-")]
     assert not leftovers, f"AppMover left staging directories behind: {leftovers}"
-    print("PASS: AppMover moves Submarine.app cleanly, strips quarantine recursively, and leaves no staging leftovers")
+    print("PASS: AppMover clears quarantine on the moved copy, keeps its signature valid, and leaves no staging leftovers")
+
+
+def verify_signed_feed(tmp):
+    package = REPO_ROOT / "macos" / "package"
+    spec = importlib.util.spec_from_file_location("submarine_appcast", package / "appcast.py")
+    appcast = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(appcast)
+    distribution = Path(run(["bash", str(package / "fetch-sparkle.sh")]).stdout.strip())
+    seed = tmp / "test-seed"
+    public = run(["xcrun", "swift", str(package / "test-sparkle-key.swift"), "--generate", str(seed)]).stdout.strip()
+    assert seed.stat().st_mode & 0o777 == 0o600
+    signer = appcast.Signer(distribution, "unused-test-account", seed)
+    signer.verify_key(public)
+    version = bundle_setting("CFBundleShortVersionString")
+    build = int(bundle_setting("CFBundleVersion"))
+    feed_url = "https://localhost:4443/fixture/appcast.xml"
+    policy = {
+        "CFBundleIdentifier": "local.submarine",
+        "CFBundleVersion": str(build),
+        "CFBundleShortVersionString": version,
+        "LSMinimumSystemVersion": "14.0",
+        "SUFeedURL": feed_url,
+        "SUPublicEDKey": public,
+        "SUEnableAutomaticChecks": True,
+        "SUAutomaticallyUpdate": True,
+        "SUAllowsAutomaticUpdates": True,
+        "SUEnableSystemProfiling": False,
+        "SUVerifyUpdateBeforeExtraction": True,
+        "SURequireSignedFeed": True,
+        "SUSignedFeedFailureExpirationInterval": 0,
+    }
+    info = tmp / "Info.plist"
+    info.write_bytes(plistlib.dumps(policy))
+    archive = tmp / appcast.release_names(version)[1]
+    with zipfile.ZipFile(archive, "w") as zip_file:
+        zip_file.writestr("Submarine.app/Contents/Info.plist", info.read_bytes())
+    feed = tmp / "appcast.xml"
+    appcast.make_feed(appcast.candidate(info, build, feed_url, public), archive, feed, "Fixture & release notes", signer)
+    xml = signer.verify_feed(feed)
+    assert appcast.latest_build(xml) == build
+    item = xml.find("channel/item")
+    assert item.findtext(appcast.sparkle("shortVersionString")) == version
+    assert item.findtext(appcast.sparkle("minimumSystemVersion")) == "14.0"
+    assert item.findtext("description") == "Fixture & release notes"
+    enclosure = item.find("enclosure")
+    assert enclosure.get("url") == feed_url.rsplit("/", 1)[0] + "/" + archive.name
+    assert enclosure.get("length") == str(archive.stat().st_size)
+
+    def rejects(function, error):
+        try:
+            function()
+        except error:
+            return
+        raise AssertionError(f"Expected {error} for {function}")
+
+    original = archive.read_bytes()
+    archive.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+    rejects(lambda: signer.verify_zip(archive, enclosure), subprocess.CalledProcessError)
+    archive.write_bytes(original)
+    tampered = tmp / "tampered.xml"
+    tampered.write_bytes(feed.read_bytes().replace(b"Fixture", b"Altered"))
+    rejects(lambda: signer.verify_feed(tampered), subprocess.CalledProcessError)
+    appcast.require_newer(build + 1, appcast.latest_build(xml))
+    rejects(lambda: appcast.require_newer(build, appcast.latest_build(xml)), ValueError)
+    rejects(lambda: appcast.require_newer(build - 1, appcast.latest_build(xml)), ValueError)
+    rejects(lambda: appcast.candidate(info, build + 1, feed_url, public), ValueError)
+    info.write_bytes(plistlib.dumps(dict(policy, SUSignedFeedFailureExpirationInterval=False)))
+    rejects(lambda: appcast.candidate(info, build, feed_url, public), ValueError)
+    download = {
+        "tagName": f"v{version}",
+        "isDraft": True,
+        "isPrerelease": False,
+        "assets": [{"name": asset, "state": "uploaded"} for asset in appcast.release_names(version)],
+    }
+    appcast.draft_assets(download, version)
+    download["assets"] = [asset for asset in download["assets"] if asset["name"] != "appcast.xml"]
+    rejects(lambda: appcast.draft_assets(download, version), ValueError)
+    print("PASS: Sparkle signed the exact feed and ZIP, rejects tampering on both, requires increasing builds and a draft with appcast.xml")
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sparkle-fixtures-only", action="store_true")
+    args = parser.parse_args()
     with TemporaryDirectory(prefix="submarine-pkg-test-") as raw_tmp:
         tmp = Path(raw_tmp)
-        dmg_path = tmp / "Submarine-fast.dmg"
-        run(["bash", "macos/install.sh", "--dmg", str(dmg_path)], env={"DMG_FAST": "1"})
-        verify_dmg(dmg_path, tmp / "home")
-        verify_release_and_cask(tmp)
+        verify_signed_feed(tmp)
+        if not args.sparkle_fixtures_only:
+            dmg_path = tmp / "Submarine-fast.dmg"
+            run(["bash", "macos/install.sh", "--dmg", str(dmg_path)], env={"DMG_FAST": "1"})
+            verify_dmg(dmg_path, tmp / "home")
+            verify_release_and_cask(tmp)
 
 
 if __name__ == "__main__":

@@ -40,6 +40,15 @@ def main(executable, home):
     assert rows["Call mum"]["up"] and rows["Call mum"]["pinned"], rows["Call mum"]
     print("PASS: --surface holds a task in Daylight")
 
+    assert run(executable, home, "--add", "Fix the tap: the washer is worn, buy a 1/2in one due fri").returncode == 0
+    rows = listing(executable, home)
+    assert rows["Fix the tap"]["description"] == "the washer is worn, buy a 1/2in one", rows["Fix the tap"]
+    assert rows["Fix the tap"].get("due") and "notes" not in rows["Fix the tap"], rows["Fix the tap"]
+    sea_file = json.loads((home / "sea.json").read_text())
+    assert all("description" not in t for t in sea_file["things"]), "descriptions must stay out of sea.json for v1.0.0 writers"
+    run(executable, home, "--drift", "Fix the tap")
+    print("PASS: 'Title: description' keeps the title short; the description lives beside the sea file")
+
     assert rows["Rent"]["up"] and rows["Rent"]["zone"] == "Surface" and "due" in rows["Rent"], rows["Rent"]
     assert "due tomorrow" in rows["Rent"]["where"], rows["Rent"]
     assert rows["Rent"].get("raining") is True, rows["Rent"]

@@ -35,13 +35,23 @@ When you drag something to a new depth, Submarine finds the answer that would pu
 - **Deadline:** how early it surfaces. The deadline itself never moves by dragging.
 - **Up through the surface:** it gets pinned to the surface. A creature dragged up through the surface becomes a task.
 
+## Buoy stacks
+
+Lift one surfaced buoy over another. A steel cradle stands up on the lower buoy, the held buoy hovers over it, and a tag says "Let go to stack" (or why the two can't stack). Let go and the buoy drops into the cradle: the lower buoy ducks under the weight and the clamp snaps shut. The lower buoy's lantern comes off for the cradle and goes back on when the pair comes apart. Both tasks must be undated or due on the same calendar day. Click either body or title to select its task. Drag the upper body to peel it off. Drag the lower body to move both.
+
+Hold a pair in the sky until the larger bird lands, then release to settle both. One Undo restores the pair. A pair released beside the sea, below the surface, or over the submarine returns to its surface slot. Peel the upper buoy first to move, tow, or drift a single item, or use the inspector on the individual task.
+
+Each task keeps its own date, buoyancy and surfacing time. When either task is below the surface, the two are drawn at their own depths. A date edit that makes the dates incompatible, a type change, or an individual removal breaks the link. The link uses the calendar and time zone when it was made.
+
+`buoy-stacks.json` lives next to `sea.json` and shares its writer lock. Older CLI and MCP versions can continue to write the sea file. The app checks links when it reads changes, and the sea file records grouped settlement and restoration in a single write each.
+
 ## Vocabulary
 
 | Thing | Word in the UI | In the world |
 |---|---|---|
 | A task | Task | a buoy |
 | An idea | Creature | a glowing creature; in the Still Deep it wanders inside its own random reach and now and then pops a little higher before sinking back (purely visual, never saved) |
-| A curious idea | Floater | a creature one buoyancy step above the Still Deep (0.2 to 0.25): timeless like the Still Deep, but it wanders up as high as two weeks deep. It's shy: when the pointer comes close it stops, flashes once and darts back down, and a quick click catches it (purely visual, never saved) |
+| A curious idea | Floater | a creature one buoyancy step above the Still Deep (0.2 to 0.25): timeless like the Still Deep, but it wanders up as high as two weeks deep. Only one floater makes an outing at a time. Above the thermocline it stops, flashes once and darts down when approached. A quick click catches it and gives it at least a minute before its next outing. Outings and cooldowns live in the app session. |
 | Now | Surface (in Daylight) | on the water |
 | Later | The Deep | under the water |
 | How much it matters | Buoyancy | how big it is, how fast it rises, how soon it comes back |
@@ -55,6 +65,9 @@ Settled and drifted things are removed from the sea file. Undo is available for 
 ## The two windows
 
 - **The menu bar popup** is for getting things done. It shows the sky (where finishing happens), the surface, and the shallows, where the submarine patrols. The deep is out of sight until you scroll under. The surface pushes back first, and trackpad momentum can't throw you back up through it.
+  At rest the popup's water reaches the next 3 days. A faint depth ruler runs down its right edge, with ticks at 1 day, 3 days, 1 week, 2 weeks, 1 month and 3 months; its labels appear only when the pointer is near. Drag any point of the ruler to stretch the scale: pull up to fit more time in view, down to spread things apart. The brass knob marks the bottom of the resting view, and a span let go near a tick settles on it. The choice sticks, and Settings can reset it. Scrolling still dives; the scale changes only when you drag the ruler.
+While diving in either view, select a task to keep the headlamp trained on its buoy. Select another buoy to move the beam. Clear the selection or return to the surface to aim with the pointer again.
+
 - **The full window** is for seeing and organizing everything:
   - **Sea:** the whole depth at once, with a ruler on the right edge, plus its own submarine.
   - **Dive Spec:** the panel for whatever is selected. It shows what you told Submarine, Buoyancy, the deadline, and notes.

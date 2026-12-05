@@ -26,20 +26,20 @@
 
 Most task apps turn into a long list of overdue items and folders you stop opening. Submarine keeps only what needs attention now on the surface. Everything else sinks, and floats back up on its own when its time comes: a few days before a deadline, or sooner or later depending on how much it matters to you. Undated ideas settle in the **Still Deep** below three months, where there is no clock, and drift there until you dive down to fetch them.
 
-Your sea lives in one local JSON file on your Mac. There is no account, no cloud sync, no telemetry, and nothing moves, completes, or reschedules itself behind your back.
+Your tasks and creatures live in a local JSON file on your Mac. Buoy stacks are saved alongside it. There is no account, cloud sync, or telemetry.
 
 ## Install
 
 Requires **macOS 14 (Sonoma) or newer** (Apple Silicon and Intel).
 
-1. [Download Submarine for Mac](https://github.com/YasirKhan36/Submarine/releases/download/v1.0.0/Submarine-v1.0.0-macos-universal.dmg).
+1. Download the Mac disk image from the [latest Submarine release](https://github.com/YasirKhan36/Submarine/releases/latest).
 2. Double-click the `.dmg` and drag **Submarine** onto **Applications**.
 3. Open **Submarine** from **Finder → Applications**. If macOS blocks it, click **Done**, then go to **System Settings → Privacy & Security → Open Anyway** and confirm **Open**.
 4. Click the submarine icon in your menu bar to open your sea.
 
 The first time it opens, a short welcome shows you where the icon lives and lets you choose launch-at-login and tips. A few one-time tips then drift by as messages in a bottle. Click one to read it, or throw it to the birds like a finished task; you can replay them anytime in **Settings**.
 
-Prefer Homebrew? `brew tap yasirkhan36/submarine https://github.com/YasirKhan36/Submarine && brew install --cask submarine`. The [installation guide](docs/install.md) has screenshots and help for Macs with a notch.
+Prefer Homebrew? `brew tap yasirkhan36/submarine https://github.com/YasirKhan36/Submarine && brew install --cask submarine`. The [installation guide](docs/install.md) covers first launch and updates, including the manual upgrade from v1.0.0.
 
 ## Daily use
 
@@ -49,15 +49,16 @@ Click the submarine in your menu bar whenever you want to glance at your sea.
 | :---: | :---: | :---: |
 | <img src="docs/images/demo-popup.png" alt="Submarine menu bar popup in daylight showing Ship v1.0 release under a raining storm cloud next to Call Mom in clear sky above the patrolling submarine" width="250"> | <img src="docs/images/demo-capture.png" alt="Submarine quick capture hatch open with Renew passport, the inline month calendar picking December 18, confirmed date badge, and Sink button" width="250"> | <img src="docs/images/demo-dive.png" alt="Submarine popup scrolled underwater at night showing Renew passport above the shimmering thermocline, the submarine headlamp beam, and glowing creature Kyoto photo zine in the Still Deep" width="250"> |
 
-- **Drop something in:** Click the patrolling submarine inside the sea or press `N` to open its hatch. Type a title and use the controls (`Tab` switches Task and Creature, `↑` / `↓` or the fader adjusts buoyancy, the round gauge toggles surfacing now vs. sinking), or type shorthand directly (`Rent due fri`, `~ pocket field recorder` for a creature, `Rent due fri !` to pin a dated item to the surface). Click the calendar button for quick offsets (`1d`, `3d`, `1w`, `1m`), type any custom date like `dec 4th` (a brass check confirms it was caught, and Return formats it cleanly), or open the inline month calendar to pick a day without typing. Once a due date is set, the surface lead-time row reveals itself right underneath.
+- **Drop something in:** Click the patrolling submarine inside the sea or press `N` to open its hatch. Type a short title, and on the line under it a one-line description (typing `Title: ` in the title takes you there too). Use the controls (`Tab` switches Task and Creature, `↑` / `↓` or the fader adjusts buoyancy, the round gauge toggles surfacing now vs. sinking), or type shorthand directly (`Rent due fri`, `~ pocket field recorder` for a creature, `Rent due fri !` to pin a dated item to the surface). Type a due date straight into the date field at the top right (`fri`, `dec 4th`, `3d`, `2w`), pick Tomorrow, 3 days, 1 week or 1 month while it's empty, or click its calendar icon for the month. Once there's a date, the row for when it should surface unfolds underneath.
 - **Dive:** Scroll down in the popup. The surface pushes back briefly before letting you break under into Rising water and the Still Deep. Double-click any buoy or creature to open it in the full window, selected. To haul a deep item up, drag it onto the submarine.
+- **Stack two surfaced buoys** by lifting one over another and letting go; it drops into a steel cradle on the lower buoy. Both must be undated or due on the same day. Drag the bottom to move both, or the top to peel it off. The larger bird settles the pair with one Undo.
 - **Finish or let go:** Drag a task into the sky and hold until a seabird lands on it, then release to settle it. Drag anything off the side to let it drift. Either action shows a 6-second undo toast, and the item stays restorable for 30 days in **Recently settled**.
 
 ### The full window
 
 Press `⌘O` or click the top-right button in the popup to open the full window. It shows the surface through three months of rising water at once, scrolls freely down into the Still Deep, and shifts gently through daylight, golden hour, and moonlit night with your clock.
 
-**Click any buoy or creature to inspect it.** Below, **Ship v1.0 release** is raining because it is due tomorrow, as Dive Spec shows. **Call Mom** floats right beside it under a clear golden sky with no deadline. Edit notes, adjust buoyancy or lead time, sink it back down, or settle it directly from the panel.
+**Click any buoy or creature to inspect it.** Below, **Ship v1.0 release** is raining because it is due tomorrow, as Dive Spec shows. **Call Mom** floats right beside it under a clear golden sky with no deadline. Edit the title, its one-line description (shown under the title when you click the buoy) and longer Details, adjust buoyancy or lead time, sink it back down, or settle it directly from the panel.
 
 <p align="center">
   <img src="docs/images/demo-inspect-storm.png" alt="Submarine full window at golden hour with Ship v1.0 release selected under its raining storm cloud next to clear-sky Call Mom, showing On the surface due tomorrow, notes, and Settle button in Dive Spec" width="780">

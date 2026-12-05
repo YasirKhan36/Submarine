@@ -9,6 +9,9 @@ import SpriteKit
 
 @MainActor final class ThingNode: SKNode {
     static func labelFontSize(scale: CGFloat) -> CGFloat { 10.5 * max(scale, 0.85) }
+    /// Surface titles: a slightly larger humanist face, rendered as a card (see TitleCard).
+    static func titleFont(scale: CGFloat) -> NSFont { TitleCard.font(size: 9.5 * max(scale, 0.85)) }
+    static func detailFont(scale: CGFloat) -> NSFont { TitleCard.detailFont(size: 8.5 * max(scale, 0.85)) }
 
     let id: UUID
     var kind: Kind
@@ -61,6 +64,38 @@ import SpriteKit
     // Labels (9-slice SKSpriteNode pill — zero per-frame SKShapeNode tessellation)
     private let labelPill = SKSpriteNode(texture: Art.labelPill)
     private let label = SKLabelNode(), labelShadow = SKLabelNode(), sub = SKLabelNode()
+    private var surfaceTitle: BuoyTitle?
+    private var surfaceTitleOffset: CGFloat?
+    private var surfaceTitleWidth: CGFloat = 0
+    private let titleCard = SKSpriteNode()
+    private var cardKey = ""
+    private var titleFade: CGFloat = 1
+    /// True while this label shows more than at rest (a full title, or a description underneath).
+    private(set) var titleExpanded = false
+    /// Hidden while the buoy is held, so its title doesn't trail under it and cover the buoy it's dropped on.
+    var titleTucked = false {
+        didSet { if titleTucked != oldValue { titleCard.alpha = titleTucked ? 0 : titleFade } }
+    }
+
+    func placeBuoyTitle(top: CGFloat? = nil) { surfaceTitleOffset = top }
+    /// Sideways slide the sea layout gives this title so it clears a neighbour's without dropping a line.
+    var labelNudge: CGFloat = 0
+    /// Fades this label while a neighbour's expanded label sits over it, so the two never read as one.
+    func fadeTitle(toward target: CGFloat) {
+        titleFade += (target - titleFade) * 0.3
+        titleCard.alpha = titleTucked ? 0 : titleFade
+    }
+    /// The lower buoy of a stack wears the steel cradle's collar instead of its lantern.
+    private(set) var stackBase = false
+    func setStackBase(_ on: Bool) {
+        guard on != stackBase else { return }
+        stackBase = on
+        if kind == .task && renderUp { disc.texture = on ? Art.buoySurfaceDeck : Art.buoySurface }
+        pennantFlag.isHidden = on || !hasPennant
+    }
+    /// Set by the scene while this buoy rides in a cradle, so it leans with the buoy underneath.
+    var riderTilt: CGFloat?
+    var bodyTilt: CGFloat { buoy.zRotation }
     // Weather cloud & rain
     private let cloudSprite = SKSpriteNode()
     private let lightningGlow = SKSpriteNode(texture: Art.softGlow)
@@ -312,7 +347,7 @@ import SpriteKit
     }
 
     private var labelVerticalOffset: CGFloat {
-        if kind == .task { return -(r * 1.02 + 4) }
+        if kind == .task { return -(surfaceTitleOffset ?? BuoyLayout.titleTop(radius: r)) }
         switch creatureSpecies {
         case 0: return -(r * 1.08 + 4) // Sea Angel
         case 1: return -(r * 1.56 + 4) // Comb Jelly
@@ -323,8 +358,8 @@ import SpriteKit
 
     func labelWorldRect() -> CGRect {
         let labelY = labelVerticalOffset
-        let w = max(24, renderedLabelWidth)
-        return CGRect(x: x + labelOffsetX - w / 2 - 4, y: y - labelY - 2, width: w + 8, height: 18)
+        let size = titleCard.size
+        return CGRect(x: x + labelOffsetX - size.width / 2, y: y - labelY - TitleCard.padY, width: size.width, height: size.height)
     }
 
     func clampLabels(leftBound: CGFloat, rightBound: CGFloat) {
@@ -332,10 +367,11 @@ import SpriteKit
         let halfW = renderedLabelWidth / 2
         let minC = leftBound + halfW
         let maxC = rightBound - halfW
-        let cx = minC <= maxC ? min(max(x, minC), maxC) : (leftBound + rightBound) / 2
+        let cx = minC <= maxC ? min(max(x + labelNudge, minC), maxC) : (leftBound + rightBound) / 2
         labelOffsetX = cx - x
         label.position = CGPoint(x: labelOffsetX, y: labelY)
         labelShadow.position = CGPoint(x: labelOffsetX + 0.6, y: labelY - 0.8)
+        titleCard.position = CGPoint(x: labelOffsetX, y: labelY + TitleCard.padY)
         if labelPill.alpha > 0 {
             let pw = renderedLabelWidth + 12
             labelPill.size = CGSize(width: pw, height: 16)
@@ -356,8 +392,11 @@ import SpriteKit
 
     func apply(_ t: Thing, up: Bool, r newR: CGFloat, depthNorm: CGFloat, nightSky: Bool,
                selected: Bool, expanded: Bool, maxLabelWidth: CGFloat, visibleWidth: CGFloat,
-               storm: Double?, raining: Bool, sub subText: String) {
+               storm: Double?, raining: Bool, sub subText: String, buoyTitle: BuoyTitle? = nil, description: String = "") {
         kind = t.kind
+        surfaceTitleOffset = nil
+        surfaceTitle = buoyTitle
+        surfaceTitleWidth = maxLabelWidth
         renderUp = up
         currentBuoyancy = CGFloat(t.buoyancy)
         currentStorm = storm ?? 0
@@ -416,7 +455,7 @@ import SpriteKit
         let stateChanged = (cachedUp != up) || (cachedKind != kind) || (cachedSelected != selected) || sizeChanged
         if stateChanged {
             cachedUp = up; cachedKind = kind; cachedSelected = selected
-            disc.texture = up ? Art.buoySurface : Art.buoyDeep
+            disc.texture = up ? (stackBase ? Art.buoySurfaceDeck : Art.buoySurface) : Art.buoyDeep
             buoy.isHidden = kind != .task; bloom.isHidden = kind != .idea
             // Subtle water-depth darkening while keeping buoys unmistakably high-contrast
             let deepDim = up ? 1.0 : max(0.84, 1.0 - depthNorm * 0.16)
@@ -460,46 +499,45 @@ import SpriteKit
         let trimmedSource = t.source?.trimmingCharacters(in: .whitespacesAndNewlines)
         let activeSource = (kind == .task && trimmedSource?.isEmpty == false) ? trimmedSource : nil
         hasPennant = activeSource != nil
-        pennantFlag.isHidden = !hasPennant
+        pennantFlag.isHidden = !hasPennant || stackBase
         if cachedSource != activeSource {
             cachedSource = activeSource
             if let src = activeSource { pennantFlag.color = Self.pennantColor(for: src) }
         }
 
-        // Label caching & clamping budget
-        let maxWKey = Int(maxLabelWidth.rounded())
-        let visWKey = Int(visibleWidth.rounded())
-        if cachedTitle != t.title || cachedMaxW != maxWKey || cachedVisibleW != visWKey || cachedExpanded != expanded || cachedBold != selected {
-            cachedTitle = t.title; cachedMaxW = maxWKey; cachedVisibleW = visWKey; cachedExpanded = expanded; cachedBold = selected
-            let fontSize = Self.labelFontSize(scale: scale)
-            let restFont = Art.font(size: fontSize, bold: false)
-            let restFit = Art.truncate(t.title, maxWidth: max(24, maxLabelWidth), font: restFont)
-            restLabelWidth = restFit.width
-            isTruncatedAtRest = restFit.truncated
-            let drawFont = Art.font(size: fontSize, bold: selected)
-            let activeFit = expanded
-                ? Art.truncate(t.title, maxWidth: max(40, visibleWidth - 12), font: drawFont)
-                : (selected ? Art.truncate(t.title, maxWidth: max(24, maxLabelWidth), font: drawFont) : restFit)
-            label.text = activeFit.text
-            labelShadow.text = activeFit.text
-            renderedLabelWidth = activeFit.width
-            label.fontName = selected ? "HelveticaNeue-Bold" : "HelveticaNeue-Medium"
-            labelShadow.fontName = label.fontName
+        // Labels: one boxless card for every kind and depth. Built only when what it shows changes.
+        let full = t.title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let focusText = selected ? (description.isEmpty ? (buoyTitle == nil ? subText : "") : description) : ""
+        let cardInputs = "\(full)|\(buoyTitle?.lines.joined(separator: "\n") ?? "-")|\(Int(maxLabelWidth))|\(Int(visibleWidth))|\(expanded)|\(selected)|\(focusText)|\(scale)|\(kind.rawValue)"
+        if cardInputs != cardKey || titleCard.parent == nil {
+            cardKey = cardInputs
+            if titleCard.parent == nil {
+                titleCard.anchorPoint = CGPoint(x: 0.5, y: 1)
+                titleCard.zPosition = 0.7
+                addChild(titleCard)
+                for node in [label, labelShadow, sub, labelPill] as [SKNode] { node.isHidden = true }
+            }
+            let font = Self.titleFont(scale: scale)
+            let rest = buoyTitle ?? BuoyTitle(full, width: max(24, maxLabelWidth), font: font, maxLines: 1)
+            let clipped = rest.lines.joined(separator: " ") != full
+            isTruncatedAtRest = clipped
+            // Selecting or hovering a clipped title shows all of it, wrapping up to three lines.
+            let room = min(max(rest.width, 170), visibleWidth - 24)
+            let shown = expanded && clipped ? BuoyTitle(full, width: room, font: font, maxLines: 3) : rest
+            let detail = focusText.isEmpty ? nil
+                : BuoyTitle(focusText, width: max(shown.width, room), font: Self.detailFont(scale: scale), maxLines: 2)
+            let tint = kind == .task ? nil : (bloomColor.blended(withFraction: 0.74, of: .white) ?? .white)
+            titleCard.texture = TitleCard.texture(shown, detail: detail, font: font, detailFont: Self.detailFont(scale: scale),
+                                                  lit: selected || expanded, tint: tint)
+            titleCard.size = TitleCard.size(shown, detail: detail)
+            titleCard.isHidden = false
+            renderedLabelWidth = titleCard.size.width
+            restLabelWidth = TitleCard.size(rest).width
+            titleExpanded = shown != rest || detail != nil
         }
-        let showPill = expanded && isTruncatedAtRest
-        labelPill.alpha = showPill ? 1 : 0
-        labelPill.isHidden = !showPill
         zPosition = expanded ? 50 : 0
-        if cachedSubText != subText {
-            cachedSubText = subText
-            sub.text = subText
-            subWidth = subText.isEmpty ? 0 : Art.textWidth(subText, font: Art.font(size: 9 * max(scale, 0.85), bold: false, mono: false))
-        }
-        let showSub = selected && !subText.isEmpty
-        sub.alpha = showSub ? 1 : 0
-        sub.isHidden = !showSub
         if kind == .task && !up {
-            let showChain = !showSub
+            let showChain = !(selected && titleExpanded)
             mooringChain.alpha = showChain ? (0.24 + depthNorm * 0.16) : 0
             mooringChain.isHidden = !showChain
         }
@@ -614,7 +652,7 @@ import SpriteKit
         }
 
         if kind == .task {
-            let tilt = onSurface ? -atan(waveSlope) : -max(-0.42, min(0.42, vx * 0.001))
+            let tilt = riderTilt ?? (onSurface ? -atan(waveSlope) : -max(-0.42, min(0.42, vx * 0.001)))
             let stretch = 1 + min(0.16, abs(vy) / 2200)
             buoy.zRotation = tilt; buoy.xScale = 1 / stretch; buoy.yScale = stretch
 
@@ -636,7 +674,7 @@ import SpriteKit
             }
 
             // Fresnel lantern beacon: pulses with deadline urgency, glows softly warm when item has notes or headlamp lit
-            if currentStorm > 0.08 && renderUp {
+            if currentStorm > 0.08 && renderUp && !stackBase {
                 let rate = currentRaining ? 4.4 : (1.5 + currentStorm * 2.0)
                 let blink = pow(max(0, sin(clock * rate + phase)), 2.2)
                 beaconGlow.isHidden = blink < 0.01
@@ -644,7 +682,7 @@ import SpriteKit
                 beaconGlow.color = currentRaining
                     ? NSColor(red: 1.0, green: 0.46, blue: 0.28, alpha: 1)
                     : NSColor(red: 0.98, green: 0.78, blue: 0.36, alpha: 1)
-            } else if hasNotes || lit > 0.05 {
+            } else if (hasNotes || lit > 0.05) && !stackBase {
                 let warmPulse = 0.26 + 0.08 * CGFloat(sin(clock * 1.4 + phase))
                 beaconGlow.isHidden = false
                 beaconGlow.alpha = min(0.85, (hasNotes ? warmPulse : 0) + lit * 0.55)
@@ -954,15 +992,15 @@ import SpriteKit
                 patrolHalfWidth: CGFloat, minX: CGFloat, maxX: CGFloat,
                 swellOffset: CGFloat, swellSlope: CGFloat,
                 depthFraction: CGFloat = 0,
-                aimPoint: CGPoint? = nil,
+                aimPoint: CGPoint? = nil, followsBuoy: Bool = false,
                 dragFathom: Double? = nil) {
         if wake.targetNode == nil, let world = parent { wake.targetNode = world }
 
         // Horizontal patrol (or gentle dock when capture box is open)
         let hasBounds = maxX >= minX
         let clampedHome = hasBounds ? min(max(homeX, minX), maxX) : homeX
-        // Deep down it follows the pointer it's looking at, so it always moves the way it faces (never reverses away).
-        let aimX: CGFloat? = (!docked && depthFraction > 0.12) ? aimPoint?.x : nil
+        // Deep down it moves the way it is looking.
+        let aimX: CGFloat? = (!docked && (followsBuoy || depthFraction > 0.12)) ? aimPoint?.x : nil
         let targetX: CGFloat
         if docked { targetX = clampedHome }
         else if let aimX { targetX = clampedHome + max(-patrolHalfWidth, min(patrolHalfWidth, aimX - clampedHome)) }
@@ -1017,9 +1055,13 @@ import SpriteKit
         let wantLidZ: CGFloat = (docked || openness > 0.05) ? 0.95 : 0.15
         if hatchLid.zPosition != wantLidZ { hatchLid.zPosition = wantLidZ }
 
-        // Volumetric tungsten headlamp: sweeps softly toward cursor in deep water and widens & brightens with depth
+        // A selected buoy is aimed at from the actual lens in the pitching hull,
+        // including when it bobs above the submarine or the camera scrolls.
         var desiredBeamAngle: CGFloat = 0
-        if let aim = aimPoint, !docked {
+        if let aim = aimPoint, !docked, followsBuoy, let world = parent {
+            let target = body.convert(CGPoint(x: aim.x, y: -aim.y), from: world)
+            desiredBeamAngle = atan2(target.y - beam.position.y, target.x - beam.position.x)
+        } else if let aim = aimPoint, !docked {
             let dxWorld = (aim.x - x) * facingSign
             let dyUp = -(aim.y - y) // SpriteKit y is UP
             if dxWorld > 12 {
@@ -1028,7 +1070,8 @@ import SpriteKit
         } else {
             desiredBeamAngle = CGFloat(sin(clock * 0.42)) * (0.06 + depthFraction * 0.14)
         }
-        beamAngle += (desiredBeamAngle - beamAngle) * min(1, CGFloat(dt) * 7.5)
+        let delta = desiredBeamAngle - beamAngle
+        beamAngle += atan2(sin(delta), cos(delta)) * min(1, CGFloat(dt) * 7.5)
         beam.zRotation = beamAngle
         let deepLight = min(1, max(0, depthFraction))
         let beamScaleW: CGFloat = 1.0 + deepLight * 0.72
@@ -1095,6 +1138,7 @@ extension ThingNode: BirdPerch {
     private(set) var targetID: UUID?
     private(set) var start: TimeInterval = 0
     var currentPos: CGPoint { pos }
+    var size: CGFloat = 1
     private var from = CGPoint(x: -40, y: 30), pos = CGPoint(x: -40, y: 30), carryFrom = CGPoint.zero
     /// The sky glow when the current phase began, so turning back mid-way fades from where it is instead of jumping.
     private var glowFrom: CGFloat?
@@ -1191,7 +1235,8 @@ extension ThingNode: BirdPerch {
         wingBack.zRotation = 0.34 - flap * 0.58
         wingBack.yScale = 0.65 + abs(flap) * 0.35
         node.position = CGPoint(x: pos.x, y: -pos.y)
-        node.xScale = state == .retreat ? -1 : 1
+        node.xScale = state == .retreat ? -size : size
+        node.yScale = size
     }
 }
 

@@ -94,6 +94,7 @@ final class MCPServer {
             if let notes = a["notes"] as? String { t.notes = notes }
             t.source = client
             try store.transact { $0.add(t) }
+            if let d = a["description"] as? String, !d.isEmpty { try store.setDescription(d, for: t.id) }
             return "Dropped in \(t.kind.label.lowercased()) \"\(t.title)\" (id \(short(t))): \(Say.whereIs(t))."
         case "sea":
             let things = try store.load().sorted { Sea.fathom($0) < Sea.fathom($1) }
@@ -103,14 +104,20 @@ final class MCPServer {
                 (kind == nil || t.kind == kind) && (which == "all" || (which == "surface") == Sea.isUp(t))
             }
             if shown.isEmpty { return things.isEmpty ? "The sea is empty." : "Nothing matches." }
-            return shown.map { "- [\(short($0))] \($0.kind.label): \($0.title) — \(Say.whereIs($0))" }.joined(separator: "\n")
+            let descriptions = try store.readDescriptions()
+            return shown.map { t in
+                let about = descriptions[t.id].map { " (\($0))" } ?? ""
+                return "- [\(short(t))] \(t.kind.label): \(t.title)\(about) — \(Say.whereIs(t))"
+            }.joined(separator: "\n")
         case "get":
             let t = try one(a["thing"])
-            var lines = ["\(t.kind.label): \(t.title) (id \(t.id.uuidString))", Say.whereIs(t),
+            var lines = ["\(t.kind.label): \(t.title) (id \(t.id.uuidString))"]
+            if let d = try store.readDescriptions()[t.id] { lines.append("Description: \(d)") }
+            lines += [Say.whereIs(t),
                          "Buoyancy \(String(format: "%.2f", t.buoyancy)) (\(Say.buoyancyZone(t.buoyancy, kind: t.kind)))"]
             if t.due != nil { lines.append("Surfaces \(Sea.leadDays(t)) days before it's due") }
             if let s = t.source { lines.append("Dropped in by \(s)") }
-            if !t.notes.isEmpty { lines.append("Notes:\n\(t.notes)") }
+            if !t.notes.isEmpty { lines.append("Details:\n\(t.notes)") }
             return lines.joined(separator: "\n")
         case "tell":
             let target = try one(a["thing"])
@@ -126,6 +133,7 @@ final class MCPServer {
                 }
             }.result
             guard let updated else { throw ToolProblem(message: "That thing is no longer in the sea.") }
+            if let d = a["description"] as? String { try store.setDescription(d, for: updated.id) }
             return "Updated \"\(updated.title)\": \(Say.whereIs(updated))."
         case "add_note":
             let target = try one(a["thing"])
@@ -168,24 +176,26 @@ final class MCPServer {
     static let tools: [[String: Any]] = [
         ["name": "drop_in", "description": "Drop a task or a creature (an idea) into the person's Submarine sea. Submarine decides where it sits from what you tell it.",
          "inputSchema": ["type": "object", "required": ["title"], "properties": [
-            "title": ["type": "string"],
+            "title": ["type": "string", "description": "A short title, two to five words, that reads at a glance on a buoy (\"Renew passport\", \"Email Prof Chen\"). Say what it is about in description, and anything longer in notes."],
+            "description": ["type": "string", "description": "One line under the title, shown when the person clicks the buoy (\"ask about the thesis extension\"). Up to 120 characters."],
             "kind": ["type": "string", "enum": ["task", "creature", "idea"], "description": "task (default), or creature for an idea (\"idea\" also works). A creature with no due date rests in the Still Deep by default."],
             "buoyancy": ["type": "number", "minimum": 0, "maximum": 1, "description": "How much it matters. 1 = comes back tomorrow, 0.67 ≈ a week, 0.42 ≈ a month, 0.26 ≈ three months. 0.25 or less rests in the Still Deep with no return date, until the person goes and gets it; for a creature, just above 0.2 up to 0.25 makes it a floater, a curious one that wanders up for a look around. Omit for the default."],
             "due": ["type": "string", "description": "Optional deadline: 2026-12-18, fri, tomorrow, in 2w, dec 18."],
             "early_days": ["type": "integer", "minimum": 0, "description": "Surface this many days before the deadline. Omit to let buoyancy decide."],
             "surface_now": ["type": "boolean", "description": "Keep it on the surface now."],
-            "notes": ["type": "string"],
+            "notes": ["type": "string", "description": "Details: longer notes, context, links. Shown in the inspector."],
          ]]],
         ["name": "sea", "description": "See what's in the sea: what's on the surface now and what comes back when.",
          "inputSchema": ["type": "object", "properties": [
             "where": ["type": "string", "enum": ["all", "surface", "deep"]],
             "kind": ["type": "string", "enum": ["task", "creature", "idea"]],
          ]]],
-        ["name": "get", "description": "Everything about one thing, including its notes.",
+        ["name": "get", "description": "Everything about one thing, including its description and details.",
          "inputSchema": ["type": "object", "required": ["thing"], "properties": ["thing": thingParam]]],
-        ["name": "tell", "description": "Change what the person told Submarine about a thing (title, kind, buoyancy, deadline, how early to surface, keep on surface). Submarine re-places it.",
+        ["name": "tell", "description": "Change what the person told Submarine about a thing (title, description, kind, buoyancy, deadline, how early to surface, keep on surface). Submarine re-places it.",
          "inputSchema": ["type": "object", "required": ["thing"], "properties": [
-            "thing": thingParam, "title": ["type": "string"], "kind": ["type": "string", "enum": ["task", "creature", "idea"]],
+            "thing": thingParam, "title": ["type": "string", "description": "A short title, two to five words."],
+            "description": ["type": "string", "description": "One line under the title. An empty string removes it."], "kind": ["type": "string", "enum": ["task", "creature", "idea"]],
             "buoyancy": ["type": "number", "minimum": 0, "maximum": 1], "due": ["type": "string", "description": "A date, or \"none\" to remove the deadline."],
             "early_days": ["type": "integer", "minimum": 0], "surface_now": ["type": "boolean"],
          ]]],

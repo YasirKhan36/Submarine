@@ -20,6 +20,7 @@ final class PopupPanel: NSPanel {
 @MainActor final class SubmarineApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let model = SeaModel(store: Store(url: Store.defaultURL()))
     private let services = Services()
+    private let updates = SubmarineUpdates()
     private var item: NSStatusItem?
     private var panel: PopupPanel?
     private var window: NSWindow?
@@ -33,6 +34,7 @@ final class PopupPanel: NSPanel {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Opened straight from the download? Offer to move into Applications first (it reopens from there).
         if AppMover.offerIfNeeded() { NSApp.terminate(nil); return }
+        updates.start()
         configureMainMenu()
         model.showWelcome = { [weak self] in self?.showWelcome() }
         model.openWindow = { [weak self] in self?.showWindow() }
@@ -297,7 +299,7 @@ final class PopupPanel: NSPanel {
     }
 
     private func makePanel() -> PopupPanel {
-        let panel = PopupPanel(contentRect: CGRect(x: 0, y: 0, width: 360, height: 420),
+        let panel = PopupPanel(contentRect: CGRect(origin: .zero, size: SeaScene.popupSize),
                                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.level = .popUpMenu
         panel.isOpaque = false
@@ -313,7 +315,7 @@ final class PopupPanel: NSPanel {
             self.model.openCapture()
             return true
         }
-        panel.contentView = NSHostingView(rootView: PopupRoot(model: model))
+        panel.contentView = NSHostingView(rootView: PopupRoot(model: model, updates: updates))
         NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: panel, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -336,7 +338,7 @@ final class PopupPanel: NSPanel {
             w.titleVisibility = .hidden
             w.isReleasedWhenClosed = false
             w.minSize = NSSize(width: 860, height: 560)
-            w.contentView = NSHostingView(rootView: WindowRoot(model: model, services: services))
+            w.contentView = NSHostingView(rootView: WindowRoot(model: model, services: services, updates: updates))
             if !w.setFrameUsingName("SubmarineWindow") {
                 w.setContentSize(NSSize(width: 1060, height: 680))
                 w.center()
@@ -406,6 +408,7 @@ final class PopupPanel: NSPanel {
         let appItem = NSMenuItem(); main.addItem(appItem)
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "Open Submarine", action: #selector(showWindow), keyEquivalent: "o").target = self
+        updates.addMenuItem(to: appMenu)
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit Submarine", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu

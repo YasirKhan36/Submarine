@@ -17,9 +17,33 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Build
-        run: bash macos/build.sh "$PWD/.build/Submarine.app"
+      - name: Build from source
+        if: matrix.runner == 'macos-15'
+        run: bash macos/build.sh "$PWD/.build/Source/Submarine.app"
+      - name: Build with Sparkle
+        run: |
+          seed="$RUNNER_TEMP/submarine-sparkle-test-seed"
+          trap 'rm -f "$seed"' EXIT
+          export SUBMARINE_SPARKLE_PUBLIC_KEY="$(xcrun swift macos/package/test-sparkle-key.swift --generate "$seed")"
+          export SUBMARINE_UPDATE_FEED_URL="https://localhost:4443/appcast.xml"
+          bash macos/build.sh --sparkle "$PWD/.build/Submarine.app"
       - name: Command line and placement
         run: python3 tests/smoke.py ".build/Submarine.app/Contents/MacOS/submarine"
       - name: Agents, Recently settled, and connections
         run: python3 tests/bridge.py ".build/Submarine.app/Contents/MacOS/submarine"
+      - name: Signed feed and archive fixtures
+        if: matrix.runner == 'macos-15'
+        run: python3 tests/package.py --sparkle-fixtures-only
+      - name: Sea scene and floater pacing
+        if: matrix.runner == 'macos-15'
+        run: |
+          mkdir -p .build
+          sed 's/^@main struct SubmarineMain/struct SubmarineMain/' macos/SubmarineApp.swift > .build/TestSubmarineApp.swift
+          app_sources=()
+          for source in macos/*.swift; do
+            if [[ "$source" != macos/SubmarineApp.swift ]]; then app_sources+=("$source"); fi
+          done
+          xcrun swiftc -swift-version 5 -parse-as-library "${app_sources[@]}" .build/TestSubmarineApp.swift tests/floaters.swift -o .build/floaters-test
+          .build/floaters-test
+          xcrun swiftc -swift-version 5 -parse-as-library "${app_sources[@]}" .build/TestSubmarineApp.swift tests/buoys.swift -o .build/buoys-test
+          .build/buoys-test

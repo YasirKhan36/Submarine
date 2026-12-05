@@ -51,7 +51,7 @@ enum Tip: String, CaseIterable, Identifiable {
         didSet { if open { openedCurrent = true } }
     }
     private var openedCurrent = UserDefaults.standard.bool(forKey: "TipOpen")
-    @Published var anchor = CGPoint(x: 180, y: 210)
+    @Published var anchor = CGPoint(x: SeaScene.popupSize.width / 2, y: 210)
     @Published var enabled: Bool { didSet { defaults.set(!enabled, forKey: "tipsOff"); if !enabled { current = nil } } }
     private let defaults = UserDefaults.standard
     private var observers: [NSObjectProtocol] = []
@@ -522,8 +522,9 @@ struct StatusCallout: View {
         let staged = folder.appendingPathComponent(".Submarine-moving-\(UUID().uuidString).app")
         defer { try? fm.removeItem(at: staged) }
         try fm.copyItem(at: bundleURL, to: staged)
-        // Clear quarantine on the staged copy (matching LetsMove) so reopening from Applications does not
-        // trap the moved bundle under AppTranslocation. The user has already passed Gatekeeper to open us.
+        // Clear quarantine on the staged copy, as LetsMove does. The user already passed Gatekeeper to open this
+        // copy; left quarantined, a bundle that Finder didn't move launches under App Translocation from a random
+        // read-only path, where this check thinks it's still outside Applications and Sparkle refuses to update it.
         let xattr = Process()
         xattr.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
         xattr.arguments = ["-dr", "com.apple.quarantine", staged.path]
