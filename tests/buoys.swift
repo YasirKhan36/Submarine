@@ -354,6 +354,13 @@ import SpriteKit
         precondition(parsed("Q3 - Q4 planning") == ("Q3 - Q4 planning", "", false))
         precondition(parsed("Meet at 3:30") == ("Meet at 3:30", "", false))
         precondition(parsed("Feed the monster due monday") == ("Feed the monster", "", true))
+        let titleDeadline = Capture.parse("Dentist due fri: bring insurance card").inlineDue
+        precondition(titleDeadline?.isPresent(in: "Dentist due frix: bring insurance card") == true)
+        precondition(titleDeadline?.isPresent(in: "Dentist: bring insurance card") == false)
+        let descriptionDeadline = Capture.parse("Call the bank: ask about the fee due fri").inlineDue
+        precondition(descriptionDeadline?.isPresent(in: "Call the bank: ask about the fee due frix") == true)
+        precondition(descriptionDeadline?.isPresent(in: "Call the bank: ask about the fee") == false)
+        precondition(Capture.parse("Look up a book about due process").inlineDue == nil)
         precondition(Capture.date(from: "fri: bring the card") == nil && Capture.date(from: "monster") == nil)
         print("PASS: popup-size sea rendered four pairs and two singles with distinct handles, separate word-wrapped title hit areas, and hatch clearance")
 

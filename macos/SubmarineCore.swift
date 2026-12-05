@@ -371,6 +371,22 @@ struct Capture: Equatable {
     /// Everything after the first "Title: description" separator (": ", " — ", " – "). It keeps the title short
     /// enough to read in the sea; the rest becomes the one-line description shown when you click it.
     var description: String = ""
+    var inlineDue: InlineDue?
+
+    /// Retains the identity of shorthand while its date is being edited. An ordinary
+    /// title containing "due", "by" or "in" is still literal until its date parses.
+    struct InlineDue: Equatable {
+        let lead: [String]
+        let inDescription: Bool
+
+        func isPresent(in text: String) -> Bool {
+            var words = text.split(separator: " ")
+            if words.first == "~" { words.removeFirst() }
+            let split = Capture.splitTitle(words.joined(separator: " "))
+            let phrase = inDescription ? split.description : split.title
+            return phrase.split(separator: " ").map(String.init).starts(with: lead)
+        }
+    }
 
     /// Lead-ins that are part of a title rather than a title of their own ("Re: budget numbers").
     private static let titlePrefixes: Set<String> = ["re", "fw", "fwd", "note", "todo", "ps", "aside", "update", "question"]
@@ -415,15 +431,18 @@ struct Capture: Equatable {
         var head = split.title.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
         var tail = split.description.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
         var due: Date?
+        var inlineDue: InlineDue?
         // A trailing "due|by <when>" or "in <n><unit>", on the title or else at the end of the description. The
         // date words must be the whole rest of that part, so nothing after them is lost.
         if let match = dueMarker(in: head, now: now, calendar: calendar) {
+            inlineDue = InlineDue(lead: Array(head.prefix(through: match.index)), inDescription: false)
             due = match.date; head.removeSubrange(match.index...)
         } else if let match = dueMarker(in: tail, now: now, calendar: calendar) {
+            inlineDue = InlineDue(lead: Array(tail.prefix(through: match.index)), inDescription: true)
             due = match.date; tail.removeSubrange(match.index...)
         }
         return Capture(title: head.joined(separator: " "), due: due, kind: kind, pinned: pinned,
-                       description: tail.joined(separator: " "))
+                       description: tail.joined(separator: " "), inlineDue: inlineDue)
     }
 
     static func strippingKindToken(_ text: String) -> String {

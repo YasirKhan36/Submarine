@@ -68,7 +68,8 @@ import SwiftUI
     struct CaptureState {
         var text: String; var detail: String; var kind: Kind; var buoyancy: Double
         var keepUp: Bool; var touched: Bool; var due: Date?; var earlyDays: Int?
-        var dateText: String; var dateBad: Bool; var draftID: UUID; var draftStamp: Date
+        var dateText: String; var dateBad: Bool; var inlineDue: Capture.InlineDue?
+        var draftID: UUID; var draftStamp: Date
     }
     var captureState: CaptureState?
     @Published var captureOwner: SeaScene.Mode = .popup
@@ -1067,6 +1068,7 @@ struct CapturePanel: View {
     @FocusState private var detailFocused: Bool
     /// Parsed once per edit, not on every property read (parsing builds dates).
     @State private var parsed = Capture.parse("")
+    @State private var inlineDue: Capture.InlineDue?
     /// One identity for the draft while it's being typed, so it only counts as changed when something real changes.
     @State private var draftID = UUID()
     @State private var draftStamp = Date()
@@ -1075,7 +1077,8 @@ struct CapturePanel: View {
         nonmutating set { model.captureCalendarOpen = newValue }
     }
     private var effectiveKind: Kind { parsed.kind ?? kind }
-    private var effectiveDue: Date? { dateBad ? nil : (parsed.due ?? due) }
+    private var invalidDate: Bool { dateBad || (inlineDue != nil && parsed.due == nil) }
+    private var effectiveDue: Date? { invalidDate ? nil : (parsed.due ?? due) }
     private var effectivePinned: Bool { keepUp || parsed.pinned }
     private var thing: Thing {
         var t = Thing(title: parsed.title.isEmpty ? "…" : parsed.title)
@@ -1085,7 +1088,7 @@ struct CapturePanel: View {
         return t
     }
     private var up: Bool { Sea.isUp(thing) }
-    private var canDrop: Bool { !dateBad && !parsed.title.trimmingCharacters(in: .whitespaces).isEmpty }
+    private var canDrop: Bool { !invalidDate && !parsed.title.trimmingCharacters(in: .whitespaces).isEmpty }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -1117,6 +1120,11 @@ struct CapturePanel: View {
                             .focused($focused)
                             .frame(height: 24)
                             .onSubmit(drop)
+                            .onKeyPress(keys: [.tab]) { press in
+                                guard press.modifiers.isEmpty else { return .ignored }
+                                detailFocused = true
+                                return .handled
+                            }
                             .onKeyPress(.escape, action: handleEscapeKey)
                             .onKeyPress(.upArrow) { step(up: true); return .handled }
                             .onKeyPress(.downArrow) { step(up: false); return .handled }
@@ -1134,8 +1142,15 @@ struct CapturePanel: View {
                             .focused($detailFocused)
                             .frame(height: 20)
                             .onSubmit(drop)
+                            .onKeyPress(keys: [.tab]) { press in
+                                switch press.modifiers {
+                                case []: dateFocused = true
+                                case .shift: focused = true
+                                default: return .ignored
+                                }
+                                return .handled
+                            }
                             .onKeyPress(.escape, action: handleEscapeKey)
-
                     }
                 }
             }
@@ -1192,13 +1207,14 @@ struct CapturePanel: View {
             if let state = model.captureState {
                 text = state.text; detail = state.detail; kind = state.kind; buoyancy = state.buoyancy
                 keepUp = state.keepUp; touched = state.touched; due = state.due; earlyDays = state.earlyDays
-                dateText = state.dateText; dateBad = state.dateBad; draftID = state.draftID; draftStamp = state.draftStamp
-                parsed = Capture.parse(text)
+                dateText = state.dateText; dateBad = state.dateBad; inlineDue = state.inlineDue
+                draftID = state.draftID; draftStamp = state.draftStamp
+                parseTitle()
                 focused = true
                 publish()
                 return
             }
-            if let held = model.heldCaptureText { text = held; parsed = Capture.parse(held) }
+            if let held = model.heldCaptureText { text = held; parseTitle() }
             let d = UserDefaults.standard
             let dueDays = d.integer(forKey: "HoldCaptureDueDays")
             if dueDays > 0 {
@@ -1218,9 +1234,8 @@ struct CapturePanel: View {
             draftStamp = .now
             publish()
         }
-        .onChange(of: text) { parsed = Capture.parse(text) }
+        .onChange(of: text) { parseTitle(); publish() }
         .onChange(of: detail) { if detail.count > Store.descriptionLimit { detail = String(detail.prefix(Store.descriptionLimit)) }; publish() }
-        .onChange(of: text) { publish() }
         .onChange(of: dateText) { publish() }
         .onChange(of: dateBad) { publish() }
         .onChange(of: touched) { publish() }
@@ -1327,10 +1342,15 @@ struct CapturePanel: View {
                             focused = true
                         }
                     }
+                    .onKeyPress(keys: [.tab]) { press in
+                        guard press.modifiers == .shift else { return .ignored }
+                        detailFocused = true
+                        return .handled
+                    }
                     .onKeyPress(.escape, action: handleEscapeKey)
             }
             .frame(width: 92)
-            if dateBad {
+            if invalidDate {
                 Image(systemName: "exclamationmark").font(.system(size: 8.5, weight: .bold)).foregroundStyle(Ink.coral)
                     .accessibilityLabel("Date not recognized")
             } else if effectiveDue != nil {
@@ -1348,8 +1368,8 @@ struct CapturePanel: View {
         .background(Ink.ivory.opacity(0.045), in: RoundedRectangle(cornerRadius: Self.controlRadius))
         .overlay(alignment: .bottom) {
             // Only the state speaks: brass once a date is caught, coral when it isn't.
-            if dateBad || (dateFocused && dateConfirmed) {
-                Rectangle().fill(dateBad ? Ink.coral.opacity(0.8) : Ink.brass.opacity(0.7)).frame(height: 1).padding(.horizontal, 8)
+            if invalidDate || (dateFocused && dateConfirmed) {
+                Rectangle().fill(invalidDate ? Ink.coral.opacity(0.8) : Ink.brass.opacity(0.7)).frame(height: 1).padding(.horizontal, 8)
             }
         }
         .animation(.easeOut(duration: 0.15), value: effectiveDue)
@@ -1397,18 +1417,23 @@ struct CapturePanel: View {
         .animation(.spring(response: 0.26, dampingFraction: 0.86), value: effectiveDue != nil)
     }
 
+    private func parseTitle() {
+        let result = Capture.parse(text)
+        if let recognized = result.inlineDue {
+            inlineDue = recognized
+        } else if inlineDue?.isPresent(in: text) != true {
+            inlineDue = nil
+        }
+        parsed = result
+    }
+
     private func editDateText(_ value: String) {
         dateText = value
         let trimmed = value.trimmingCharacters(in: .whitespaces)
-        dateBad = !trimmed.isEmpty && Capture.date(from: trimmed) == nil
-        if trimmed.isEmpty {
-            setDue(nil)
-        } else if let date = Capture.date(from: trimmed) {
-            setDue(date)
-            calendarMonth = max(.now, date)
-        } else {
-            setDue(nil)
-        }
+        let date = Capture.date(from: trimmed)
+        dateBad = !trimmed.isEmpty && date == nil
+        setDue(date)
+        if let date { calendarMonth = max(.now, date) }
     }
 
     private func chip(_ label: String, on: Bool, accent: Color = Ink.brass, action: @escaping () -> Void) -> some View {
@@ -1424,7 +1449,8 @@ struct CapturePanel: View {
         guard model.captureOpen && model.captureOwner == mode else { return }
         model.captureState = .init(text: text, detail: detail, kind: kind, buoyancy: buoyancy,
                                    keepUp: keepUp, touched: touched, due: due, earlyDays: earlyDays,
-                                   dateText: dateText, dateBad: dateBad, draftID: draftID, draftStamp: draftStamp)
+                                   dateText: dateText, dateBad: dateBad, inlineDue: inlineDue,
+                                   draftID: draftID, draftStamp: draftStamp)
         model.draft = canDrop ? thing : nil
     }
 
@@ -1433,7 +1459,7 @@ struct CapturePanel: View {
     private func applyDefaults() {
         guard !touched else { return }
         let k = parsed.kind ?? kind
-        let dated = (parsed.due ?? due) != nil
+        let dated = effectiveDue != nil
         keepUp = k == .task && !dated
         buoyancy = Sea.defaultBuoyancy(kind: k, dated: dated)
     }
@@ -1460,7 +1486,8 @@ struct CapturePanel: View {
         SoundEffects.shared.play(.drop)
         draftID = UUID()
         model.draft = nil
-        text = ""; detail = ""; parsed = Capture.parse(""); due = nil; dateText = ""; dateBad = false; earlyDays = nil; showCalendar = false; touched = false; applyDefaults()
+        text = ""; detail = ""; parsed = Capture.parse(""); inlineDue = nil
+        due = nil; dateText = ""; dateBad = false; earlyDays = nil; showCalendar = false; touched = false; applyDefaults()
         withAnimation(.spring(response: 0.3)) { model.captureOpen = false }
     }
 
