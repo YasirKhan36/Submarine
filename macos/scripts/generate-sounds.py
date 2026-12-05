@@ -16,7 +16,6 @@ SOUNDS = Path(__file__).resolve().parents[1] / "Sounds"
 PREVIEWS = "https://cdn.freesound.org/previews/"
 GAME_AUDIO = "https://opengameart.org/sites/default/files/"
 SOURCES = {
-    "cork": "875/875426_16682330-hq.mp3",
     "cloth": "584/584866_9735996-hq.mp3",
     "cloth-soft": "493/493501_9961300-hq.mp3",
     "hydrophone": "852/852167_18763192-hq.mp3",
@@ -27,8 +26,10 @@ SOURCES = {
     "bubble": "395/395556_2247456-hq.mp3",
     "sonar": "32/32093_114160-hq.mp3",
 }
-WAVE_SOURCES = {
-    "light-tap": "UI_SFX_Set.zip#click1.wav",
+GAME_AUDIO_SOURCES = {
+    "soft-wood": "100-CC0-wood-metal-SFX.zip#wood_hit_05.ogg",
+    "soft-knock": "UI_SFX_Set.zip#click2.wav",
+    "soft-touch": "UI_SFX_Set.zip#rollover5.wav",
     "light-switch": "UI_SFX_Set.zip#switch11.wav",
     "surface-splash": "splash1_0.wav",
     "trailing-water": "splash2_0.wav",
@@ -37,9 +38,9 @@ WAVE_SOURCES = {
 
 # Source, start and duration in seconds, high-pass and low-pass in Hz, peak and RMS ceilings in dBFS.
 EDITS = {
-    "drop":     ("cork",        0.116, 0.104,  90, 1750, -25, -37),
-    "drop-2":   ("cork",        0.516, 0.110,  95, 1600, -25, -37),
-    "drop-3":   ("light-tap",   0.000, 0.090, 130, 1750, -25, -37),
+    "drop":     ("soft-wood",   0.038, 0.081, 140, 1250, -30, -42),
+    "drop-2":   ("soft-knock",  0.000, 0.054, 140, 1150, -31, -42),
+    "drop-3":   ("soft-touch",  0.000, 0.082, 160, 1450, -31, -42),
     "settle":   ("cloth-soft",  0.122, 0.214, 215, 3200, -23, -35),
     "settle-2": ("cloth",      17.291, 0.207, 240, 3000, -23, -35),
     "drift":    ("swish",       7.340, 0.219, 160, 1850, -26, -38),
@@ -61,14 +62,14 @@ EDITS = {
 def read_source(name, cache):
     wav = cache / f"{name}.wav"
     if not wav.exists():
-        if name in WAVE_SOURCES:
-            filename, _, member = WAVE_SOURCES[name].partition("#")
+        if name in GAME_AUDIO_SOURCES:
+            filename, _, member = GAME_AUDIO_SOURCES[name].partition("#")
             with urlopen(GAME_AUDIO + filename, timeout=30) as response:
                 data = response.read()
             if member:
                 with ZipFile(BytesIO(data)) as archive:
                     data = archive.read(member)
-            raw = cache / f"{name}-original.wav"
+            raw = cache / f"{name}-original{Path(member or filename).suffix}"
             raw.write_bytes(data)
         else:
             raw = cache / f"{name}.mp3"
@@ -122,6 +123,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     args.cache.mkdir(parents=True, exist_ok=True)
     SOUNDS.mkdir(exist_ok=True)
-    materials = {name: read_source(name, args.cache) for name in SOURCES | WAVE_SOURCES}
+    materials = {name: read_source(name, args.cache) for name in SOURCES | GAME_AUDIO_SOURCES}
     for name, (source, *settings) in EDITS.items():
         render(name, materials[source], *settings)

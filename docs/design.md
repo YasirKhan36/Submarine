@@ -70,7 +70,7 @@ Sound effects are off by default. Welcome and Settings share one preference. Ena
 | Dive and come back up | A muffled hydrophone rush down and a small surface splash up | A deliberate gesture crosses the waterline in the menu bar sea. |
 | Sink and float | A deep bubble down and a damped lever up | A drag, haul, Float or Sink control, or buoyancy gesture moves an item across the surface and saves. Making a creature into a task uses the lever cue. |
 | Settle, let drift, and bring back | A cloth release, a receding water wash, or a light clasp | The item enters or leaves Recently Settled after a successful save. |
-| Capture | A cushioned cork tap | The hatch has saved a task or creature. |
+| Capture | A short, muted wooden tap | The hatch has saved a task or creature. |
 | Sonar | A short damped ping | A manual sweep starts, with at least 1.6 seconds between audible pings. |
 
 Typing, ordinary scrolling, movement during a drag, automatic camera moves, scheduled surfacing, and arrivals from outside the app are silent. Unrelated cues have a short gap between them. A higher-priority action or a quick reversal can interrupt the prior cue. Further repeats within the cue's minimum interval stay quiet. Turning the preference off stops any cue in progress.
@@ -79,7 +79,7 @@ A listening study should compare sound on and off over repeated sessions, with c
 
 The app bundles short, peak-limited edits of CC0 recordings. To regenerate them, run `python3 macos/scripts/generate-sounds.py` on macOS. The script downloads the sources to an ignored cache and uses `afconvert` to decode them. The app build uses the checked-in WAVs.
 
-- Capture and release. [Cork-side coaster](https://freesound.org/people/loganzsound/sounds/875426/), [organic UI sounds](https://opengameart.org/content/51-ui-sound-effects-buttons-switches-and-clicks), [fabric rustles](https://freesound.org/people/Kawgrim/sounds/584866/), [clothes movement](https://freesound.org/people/Joao_Janz/sounds/493501/)
+- Capture and release. [Wood contact](https://opengameart.org/content/100-cc0-metal-and-wood-sfx), [organic UI sounds](https://opengameart.org/content/51-ui-sound-effects-buttons-switches-and-clicks), [fabric rustles](https://freesound.org/people/Kawgrim/sounds/584866/), [clothes movement](https://freesound.org/people/Joao_Janz/sounds/493501/)
 - Water and depth. [Hydrophone submersion](https://freesound.org/people/KolbyRFX/sounds/852167/), [gentle water](https://freesound.org/people/Daen23/sounds/431627/), [water contact](https://opengameart.org/content/water-splash-and-sand-footsteps), [water swish](https://freesound.org/people/crcavol/sounds/154648/), [decanter bubbles](https://freesound.org/people/Kinoton/sounds/395556/), [single bubbles](https://opengameart.org/content/bubble-sound-effects)
 - Mechanisms and sonar. [Small lever](https://freesound.org/people/LamaMakesMusic/sounds/403560/), [bottle clasp](https://freesound.org/people/_sinny_/sounds/822397/), [sonar](https://freesound.org/people/jbum/sounds/32093/)
 
