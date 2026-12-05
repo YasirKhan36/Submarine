@@ -41,7 +41,7 @@ When you drag something to a new depth, Submarine finds the answer that would pu
 |---|---|---|
 | A task | Task | a buoy |
 | An idea | Creature | a glowing creature; in the Still Deep it wanders inside its own random reach and now and then pops a little higher before sinking back (purely visual, never saved) |
-| A curious idea | Floater | a creature one buoyancy step above the Still Deep (0.2 to 0.25): timeless like the Still Deep, but it wanders up as high as two weeks deep. It's shy: when the pointer comes close it stops, flashes once and darts back down, and a quick click catches it (purely visual, never saved) |
+| A curious idea | Floater | a creature one buoyancy step above the Still Deep (0.2 to 0.25): timeless like the Still Deep, but it wanders up as high as two weeks deep. Only one floater makes an outing at a time. Above the thermocline it stops, flashes once and darts down when approached. A quick click catches it and gives it at least a minute before its next outing. Outings and cooldowns live in the app session. |
 | Now | Surface (in Daylight) | on the water |
 | Later | The Deep | under the water |
 | How much it matters | Buoyancy | how big it is, how fast it rises, how soon it comes back |

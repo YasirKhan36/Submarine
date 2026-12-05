@@ -42,7 +42,10 @@ import SwiftUI
         }
     }
 
-    @Published private(set) var things: [Thing] = []
+    let floaterOutings = FloaterOutings()
+    @Published private(set) var things: [Thing] = [] {
+        didSet { floaterOutings.sync(Set(things.lazy.filter(Sea.isFloater).map(\.id))) }
+    }
     @Published private(set) var gone: [Gone] = []
     @Published var selectedID: UUID? {
         didSet {
@@ -337,7 +340,12 @@ struct SeaSpriteView: NSViewRepresentable {
         view.presentScene(SeaScene(mode: mode, model: model, size: size))
         return view
     }
+    static func dismantleNSView(_ view: SeaView, coordinator: ()) {
+        (view.scene as? SeaScene)?.setOutingVisibility(false)
+    }
+
     func updateNSView(_ view: SeaView, context: Context) {
+        if paused || hidden { (view.scene as? SeaScene)?.setOutingVisibility(false) }
         if view.isPaused != paused { view.isPaused = paused }
         if view.isHidden != hidden { view.isHidden = hidden }
     }

@@ -73,7 +73,7 @@ cat > "$staged/Contents/Info.plist" <<PLIST
 PLIST
 
 sdk="$(xcrun --show-sdk-path)"
-sources=(SubmarineCore.swift SubmarineBridge.swift SubmarineServices.swift SeaArt.swift SeaNodes.swift SeaScene.swift SubmarineViews.swift SubmarineOnboarding.swift SubmarineApp.swift)
+sources=(SubmarineCore.swift SubmarineBridge.swift SubmarineServices.swift SeaArt.swift SeaNodes.swift FloaterOutings.swift SeaScene.swift SubmarineViews.swift SubmarineOnboarding.swift SubmarineApp.swift)
 
 if [[ "$universal" == true ]]; then
     xcrun swiftc -parse-as-library -swift-version 5 -O \

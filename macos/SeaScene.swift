@@ -214,6 +214,10 @@ final class SeaView: SKView {
         updateSurface(force: true)
     }
 
+    override func willMove(from view: SKView) {
+        setOutingVisibility(false)
+    }
+
     override func didChangeSize(_ oldSize: CGSize) {
         guard shakeNode.parent != nil, mode == .chart else { return }
         if !subHomed && W > 60 {
@@ -708,59 +712,104 @@ final class SeaView: SKView {
             if allowFloat { forgetFloater(t.id) }   // stopped being a floater: forget its drift and its nerves
             return base
         }
-        // Down in the Still Deep, ideas wander, and now and then drift up a little before sinking back. Floaters (one
-        // buoyancy step above the Still Deep) are curious: they come up through the rising water as high as two weeks
-        // deep, and are shy of the pointer.
         let curious = Sea.isFloater(t)
         let ceiling = curious ? deepY(days: Sea.floaterCeilingDays) : thermoY + 26
-        let roomDown = max(0, bottomY - 54 - base.y)
-        let o = floaterOffset(t.id, now: clock, roomUp: max(0, base.y - ceiling), roomDown: roomDown, curious: curious)
-        if curious { floaterNerves(t.id, base: base, offset: o, ceiling: ceiling, floor: bottomY - 54) } else if nerves[t.id] != nil { nerves[t.id] = nil; nerveRoom[t.id] = nil }
+        let floor = bottomY - 54
+        let o = floaterOffset(t.id, roomUp: max(0, base.y - ceiling), roomDown: max(0, floor - base.y),
+                              curious: curious, base: base)
+        if curious { floaterNerves(t.id, base: base, ceiling: ceiling, floor: floor) }
+        else if nerves[t.id] != nil { nerves[t.id] = nil; nerveRoom[t.id] = nil }
         return CGPoint(x: min(max(base.x + o.dx, leftBound + 18), rightBound - 18),
-                       y: min(max(base.y + o.dy, ceiling), bottomY - 54))
+                       y: min(max(base.y + o.dy, ceiling), floor))
     }
 
     // MARK: floaters (Still Deep ideas)
 
-    /// Each floater has its own reach, so they don't all bob in the same places: how far it strays sideways,
-    /// how far up it usually goes, how far up a "pop" can carry it, and how far down it sinks. It drifts between
-    /// randomly chosen points inside that reach, easing each leg. Purely visual: nothing is ever written.
+    private enum OutingLeg { case rising, retreating, returning }
     private struct Floater {
-        var reachX: CGFloat, reachUp: CGFloat, popUp: CGFloat, reachDown: CGFloat
+        var reachX: CGFloat, reachUp: CGFloat, reachDown: CGFloat
         var from = CGVector.zero, to = CGVector.zero, start: TimeInterval = 0, duration: TimeInterval = 0
-        var lastWasPop = false
+        var outing: OutingLeg?
+        var lastWasDeepBob = false
     }
     private var floaters: [UUID: Floater] = [:]
+    private let outingScene = UUID()
 
-    private func floaterOffset(_ id: UUID, now: TimeInterval, roomUp: CGFloat, roomDown: CGFloat, curious: Bool = false) -> CGVector {
+    func setOutingVisibility(_ showing: Bool) {
+        model.floaterOutings.setVisible(outingScene, showing)
+        if !showing {
+            for id in floaters.keys where floaters[id]?.outing != nil { forgetFloater(id) }
+            hoverExited()
+        }
+    }
+
+    private func updateOutings(_ things: [Thing], layout: Layout, previewing: Bool) {
+        let visible = isSceneVisible
+        setOutingVisibility(visible)
+        let interacting = previewing || grab != nil || bottleGrab != nil || model.selectedID != nil || model.captureOpen
+        guard visible, !model.things.isEmpty,
+              model.floaterOutings.canBegin(scene: outingScene, interacting: interacting) else { return }
+        let candidates = things.compactMap { thing -> UUID? in
+            guard Sea.isFloater(thing), let fl = floaters[thing.id], fl.outing == nil,
+                  let node = nodes[thing.id], node.birth == nil, !node.traveling, !node.falling,
+                  !node.carried, !node.hauling, !node.leaving,
+                  case .calm = nerves[thing.id] ?? .calm,
+                  let f = layout.fathom[thing.id] else { return nil }
+            // Only spend an outing where the route through the thermocline can be seen.
+            let apex = deepY(days: Sea.floaterCeilingDays)
+            guard camY <= thermoY, camY + H >= apex, deepY(fathom: f) > thermoY else { return nil }
+            return thing.id
+        }
+        if let id = model.floaterOutings.begin(scene: outingScene, candidates: candidates, interacting: false),
+           var fl = floaters[id] {
+            fl.from = offsetNow(fl, clock)
+            fl.start = clock
+            fl.duration = .random(in: 3.5...5)
+            fl.outing = .rising
+            floaters[id] = fl
+        }
+    }
+
+    private func floaterOffset(_ id: UUID, roomUp: CGFloat, roomDown: CGFloat, curious: Bool, base: CGPoint) -> CGVector {
         var fl = floaters[id] ?? {
-            let k = scaleK
-            var made = Floater(reachX: .random(in: 28...130) * k, reachUp: .random(in: 18...60) * k,
-                               popUp: .random(in: 70...170) * k, reachDown: .random(in: 12...46) * k)
-            made.start = now; made.duration = .random(in: 0.5...4)     // first leg starts soon, at different times
+            var made = Floater(reachX: .random(in: 28...130) * scaleK, reachUp: .random(in: 18...60) * scaleK,
+                               reachDown: .random(in: 12...46) * scaleK)
+            made.start = clock
+            made.duration = .random(in: 0.5...4)
             return made
         }()
-        if now >= fl.start + fl.duration {
-            fl.from = fl.to; fl.start = now
-            let wasPop = fl.lastWasPop
-            // Fit the reach to the room it actually has (close under the thermocline there's less above it), keeping
-            // the usual drift in the lower part of that room so a pop always rises visibly higher than a drift.
-            let usualUp = min(fl.reachUp, roomUp * 0.4), down = min(fl.reachDown, roomDown)
-            // A curious floater's look around can take it all the way up to its ceiling, and it goes more often.
-            let popLow = max(usualUp * 1.35 + 8, roomUp * (curious ? 0.35 : 0.55)), popHigh = curious ? roomUp : min(fl.popUp, roomUp)
-            if !wasPop && popHigh > popLow && Double.random(in: 0...1) < (curious ? 0.4 : 0.2) {
-                // A pop: rise noticeably higher, a little quicker...
-                fl.to = CGVector(dx: fl.from.dx + .random(in: -0.35...0.35) * fl.reachX, dy: -.random(in: popLow...popHigh))
-                fl.duration = .random(in: 2.6...4.2); fl.lastWasPop = true
+        let active = model.floaterOutings.active
+        let ownsOuting = active?.item == id && active?.scene == outingScene
+        let usualUp = curious ? min(fl.reachUp, max(0, base.y - thermoY - 16)) : min(fl.reachUp, roomUp)
+        let down = min(fl.reachDown, roomDown)
+        let calm: Bool
+        if case .calm = nerves[id] ?? .calm { calm = true } else { calm = false }
+
+        if calm && fl.outing == .rising && ownsOuting && clock < fl.start + fl.duration {
+            fl.to = CGVector(dx: 0, dy: -roomUp)
+        } else if calm && (clock >= fl.start + fl.duration || (fl.outing == .rising && !ownsOuting)) {
+            fl.from = offsetNow(fl, clock)
+            fl.start = clock
+            fl.to = CGVector(dx: .random(in: -1...1) * fl.reachX, dy: .random(in: -usualUp...down))
+            if fl.outing == .rising || fl.outing == .retreating {
+                fl.outing = .returning
+                fl.duration = .random(in: 5...8)
             } else {
-                // ...otherwise (and always right after a pop) wander somewhere in the usual reach, which sinks it back down.
-                fl.to = CGVector(dx: .random(in: -1...1) * fl.reachX, dy: .random(in: -usualUp...max(-usualUp + 1, down)))
-                fl.duration = wasPop ? .random(in: 5...8) : .random(in: 6...13); fl.lastWasPop = false
+                if fl.outing == .returning { model.floaterOutings.finish(item: id, scene: outingScene) }
+                fl.outing = nil
+                fl.duration = .random(in: 6...13)
+                let bobHigh = min(roomUp, 170 * scaleK)
+                let bobLow = max(usualUp * 1.35 + 8, roomUp * 0.55)
+                let bob = !curious && !fl.lastWasDeepBob && bobHigh > bobLow && Double.random(in: 0...1) < 0.2
+                if bob {
+                    fl.to.dy = -.random(in: bobLow...bobHigh)
+                    fl.duration = .random(in: 2.6...4.2)
+                }
+                fl.lastWasDeepBob = bob
             }
-            fl.to.dx = max(-fl.reachX, min(fl.reachX, fl.to.dx))
         }
         floaters[id] = fl
-        return offsetNow(fl, now)
+        return offsetNow(fl, clock)
     }
 
     private func offsetNow(_ fl: Floater, _ now: TimeInterval) -> CGVector {
@@ -784,14 +833,16 @@ final class SeaView: SKView {
 
     /// Everything a floater carries: its wander, its nerves, its glow. Cleared whenever it stops being one.
     private func forgetFloater(_ id: UUID) {
-        if floaters[id] != nil { floaters[id] = nil }
+        if floaters.removeValue(forKey: id)?.outing != nil {
+            model.floaterOutings.finish(item: id, scene: outingScene)
+        }
         if nerves[id] != nil { nerves[id] = nil }
         if frightGlow[id] != nil { frightGlow[id] = nil }
         if nerveRoom[id] != nil { nerveRoom[id] = nil }
     }
     private var hoverWorld: CGPoint? { hoverViewPoint.map { CGPoint(x: $0.x, y: $0.y + camY) } }
 
-    private func floaterNerves(_ id: UUID, base: CGPoint, offset: CGVector, ceiling: CGFloat, floor: CGFloat) {
+    private func floaterNerves(_ id: UUID, base: CGPoint, ceiling: CGFloat, floor: CGFloat) {
         guard var fl = floaters[id], let node = nodes[id], !node.leaving else { return }
         // In your hand it's caught, and stays caught for a moment after you let go.
         if grab?.id == id { nerves[id] = .caught(since: clock); return }
@@ -799,7 +850,8 @@ final class SeaView: SKView {
         guard node.birth == nil, !node.traveling, !node.falling, !node.carried, !node.hauling else {
             if nerves[id] != nil { nerves[id] = nil }
             // Keep a newly arriving floater anchored at home until it finishes its trip down.
-            fl.from = .zero; fl.to = .zero; fl.start = clock; fl.duration = max(fl.duration, 1.5); fl.lastWasPop = false
+            if fl.outing != nil { model.floaterOutings.finish(item: id, scene: outingScene) }
+            fl.from = .zero; fl.to = .zero; fl.start = clock; fl.duration = 1.5; fl.outing = nil
             floaters[id] = fl
             return
         }
@@ -809,21 +861,24 @@ final class SeaView: SKView {
             return hypot(p.x - node.x, p.y - node.y) < 70 * scaleK
         }()
         let state = nerves[id] ?? .calm
+        let exposed = FloaterOutings.canNotice(depth: node.y, thermocline: thermoY, near: near)
         switch state {
         case .calm:
-            // Only while it's actually out wandering above its resting place (never while sinking home for the first time).
-            let exploring = offset.dy < -28 * scaleK && node.y < base.y - 28 * scaleK
-            if near && exploring { nerves[id] = .noticing(since: clock) }
+            let active = model.floaterOutings.active
+            if exposed && active?.item == id && active?.scene == outingScene {
+                nerves[id] = .noticing(since: clock)
+            }
         case .noticing(let since):
-            if !near { nerves[id] = .calm }
+            if !exposed { nerves[id] = .calm }
             else if clock - since > 0.55 {
+                model.floaterOutings.frightened(id)
                 fright(node)
                 nerves[id] = .fleeing(lastNear: clock, nextDart: clock, first: true)
             }
         case .fleeing(var lastNear, var nextDart, var first):
-            if near { lastNear = clock }
+            if exposed { lastNear = clock }
             if clock - lastNear > 1.4 { nerves[id] = .calm; break }
-            if clock >= nextDart {
+            if exposed && clock >= nextDart {
                 dart(node, strength: first ? 1.25 : 1, floor: floor)   // the first bolt is the hardest
                 first = false; nextDart = clock + .random(in: 0.55...0.85)
             }
@@ -834,7 +889,8 @@ final class SeaView: SKView {
         // While it's anything but calm its wander follows where it really is, so calming down never snaps it back.
         if case .calm = state, case .calm = nerves[id] ?? .calm { return }
         let actual = CGVector(dx: node.x - base.x, dy: node.y - base.y)
-        fl.from = actual; fl.to = actual; fl.start = clock; fl.duration = 0.4; fl.lastWasPop = true   // next leg: a calm wander
+        fl.from = actual; fl.to = actual; fl.start = clock; fl.duration = 0.4
+        if fl.outing != nil { fl.outing = .retreating }   // return smoothly from the actual position
         floaters[id] = fl
     }
 
@@ -891,6 +947,7 @@ final class SeaView: SKView {
 
     /// Clicked a floater that was noticing or fleeing: caught.
     private func catchFloater(_ node: ThingNode) {
+        model.floaterOutings.caught(node.id)
         switch nerves[node.id] {
         case .noticing, .fleeing:
             nerves[node.id] = .caught(since: clock)
@@ -1669,6 +1726,7 @@ final class SeaView: SKView {
         }
         updateAmbient(dt)
         reconcile(things, layout: lay, now: renderNow)
+        updateOutings(things, layout: lay, previewing: previewDays > 0.01)
         sonarFX.update(dt: dt, nodes: nodes)
         planktonWake.update(dt: dt)
 
