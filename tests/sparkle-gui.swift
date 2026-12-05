@@ -55,11 +55,13 @@ import Foundation
             finish("ERROR: App delegate did not configure its updater")
             return
         }
-        if mode == "background" {
+        if ["background", "background-retry", "quit"].contains(mode) {
             if build == "7" {
                 let saved = (try? model.store.load())?.contains { $0.title == "Edit pending before Sparkle relaunched" } == true
-                finish(saved && updates.readyVersion == nil ? "restarted into the update, pending edit survived" :
-                    "ERROR: Background relaunch state edit=\(saved), ready=\(updates.readyVersion ?? "nil")")
+                let descriptionSaved = mode != "background-retry" ||
+                    (try? model.store.readDescriptions().values.contains("Description saved after retry")) == true
+                finish(saved && descriptionSaved && updates.readyVersion == nil ? "restarted into the update, pending edits survived" :
+                    "ERROR: Background relaunch state edit=\(saved), description=\(descriptionSaved), ready=\(updates.readyVersion ?? "nil")")
             } else {
                 waitForBackgroundDownload(updates, model: model)
             }
@@ -111,11 +113,63 @@ import Foundation
                 model.updateDebounced(thing.id) { $0.title = "Edit pending before Sparkle relaunched" }
                 let pending = (try? model.store.load())?.first?.title != "Edit pending before Sparkle relaunched"
                 self.record("restart offered for \(ready), edit pending on disk: \(pending)")
-                updates.restartToUpdate()
+                switch self.mode {
+                case "quit":
+                    self.record("requested ordinary Quit with the update staged")
+                    NSApp.terminate(nil)
+                case "background-retry":
+                    self.verifyRestartWithFailedSave(updates, model: model, thing: thing)
+                default:
+                    updates.restartToUpdate()
+                }
             }
         }
         self.timer = timer
         RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func verifyRestartWithFailedSave(_ updates: SubmarineUpdates, model: SeaModel, thing: Thing) {
+        let sidecar = model.store.descriptionsURL
+        do {
+            try FileManager.default.createDirectory(at: sidecar, withIntermediateDirectories: false)
+        } catch {
+            finish("ERROR: Could not create failed-save fixture: \(error)")
+            return
+        }
+        model.setDescriptionDebounced(thing.id, "Description saved after retry")
+        let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                for window in NSApp.windows where window.isVisible {
+                    guard let view = window.contentView else { continue }
+                    let buttons = self.contents(view).compactMap { $0 as? NSButton }
+                    if buttons.contains(where: { $0.title == "Quit Anyway" }),
+                       let cancel = buttons.first(where: { $0.title == "Cancel" }) {
+                        timer.invalidate()
+                        self.record("blocked restart because the description could not be saved")
+                        cancel.performClick(nil)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                            guard model.description(thing.id) == "Description saved after retry" else {
+                                self.finish("ERROR: Cancelling restart lost the pending description")
+                                return
+                            }
+                            do {
+                                try FileManager.default.removeItem(at: sidecar)
+                                self.record("retained the edit after Cancel; retrying the staged update")
+                                updates.restartToUpdate()
+                            } catch {
+                                self.finish("ERROR: Could not restore the fixture: \(error)")
+                            }
+                        }
+                        return
+                    }
+                }
+            }
+        }
+        self.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
+        RunLoop.main.add(timer, forMode: .modalPanel)
+        updates.restartToUpdate()
     }
 
     private func checkWhenReady() {

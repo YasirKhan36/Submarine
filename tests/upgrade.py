@@ -95,11 +95,13 @@ def migrate(previous, candidate, root):
         assert {row["title"] for row in rows} == {"Dated task", "Undated task", "Written by pre-update MCP"}
         assert "Archived task" in run([executable, "--gone"], env=env).stdout
         assert launcher.read_bytes() == registered
+    candidate_version = plistlib.loads((candidate / INFO).read_bytes())["CFBundleShortVersionString"]
     with mcp_server(launcher, env) as reconnected:
-        assert version(reconnected) == "1.0.2"
+        assert version(reconnected) == candidate_version
         f = reconnected("tools/call", name="sea", arguments={})
         assert not f["isError"], f
-    print("PASS: public v1.0.0 replacement preserves dated, undated and settled items; old MCP can still write; the same launcher reconnects to 1.0.2")
+    print(f"PASS: public v1.0.0 replacement preserves dated, undated and settled items; old MCP can still write; "
+          f"the same launcher reconnects to {candidate_version}")
 
 
 def gui(candidate, fixture, root):
@@ -121,7 +123,8 @@ def gui(candidate, fixture, root):
     with ThreadingHTTPServer(("127.0.0.1", 0), partial(Handler, directory=web)) as server:
         Thread(target=server.serve_forever, daemon=True).start()
         try:
-            for mode in ["tampered-feed", "tampered-zip", "offline", "up-to-date", "install", "background"]:
+            for mode in ["tampered-feed", "tampered-zip", "offline", "up-to-date", "install",
+                         "background", "background-retry", "quit"]:
                 case = root / mode
                 case.mkdir()
                 identifier = "local.submarine.updatefixture." + uuid.uuid4().hex
@@ -162,11 +165,18 @@ def gui(candidate, fixture, root):
                     try:
                         deadline = time.monotonic() + 45
                         while not result.exists() and time.monotonic() < deadline:
+                            # A quit install does not relaunch the app to write a result.
+                            if mode == "quit":
+                                try:
+                                    if plistlib.loads((app / INFO).read_bytes())["CFBundleVersion"] == "7":
+                                        break
+                                except FileNotFoundError:
+                                    pass  # Sparkle can briefly be between bundles.
                             time.sleep(0.18)
                         contents = events.read_text() if events.exists() else "(no events)"
                         diagnostic = f"{mode} HTTP requests: {requests}\n{contents}\n{(case / 'console').read_text()}"
-                        assert result.exists(), diagnostic
-                        outcome = result.read_text()
+                        assert result.exists() or mode == "quit", diagnostic
+                        outcome = result.read_text() if result.exists() else ""
                         assert "ERROR:" not in outcome, diagnostic
                         build = plistlib.loads((app / INFO).read_bytes())["CFBundleVersion"]
                         requested_zip = f"/{mode}/Submarine-7.zip" in requests
@@ -175,11 +185,20 @@ def gui(candidate, fixture, root):
                             assert "edit pending on disk: true" in contents, diagnostic
                             assert "pending edit and preferences survived" in outcome, diagnostic
                             assert "confirmed Install Update" in contents and "confirmed Install and Relaunch" in contents, diagnostic
-                        elif mode == "background":
+                        elif mode in {"background", "background-retry", "quit"}:
                             assert build == "7" and requested_zip, diagnostic
                             assert "restart offered for 1.0.3, edit pending on disk: true" in contents, diagnostic
                             assert "Install Update" not in contents, diagnostic
-                            assert "restarted into the update, pending edit survived" in outcome, diagnostic
+                            if mode == "quit":
+                                assert "requested ordinary Quit with the update staged" in contents, diagnostic
+                                saved = run([candidate / EXECUTABLE, "--list"], env={"SUBMARINE_HOME": str(case / "sea")})
+                                assert "Edit pending before Sparkle relaunched" in saved.stdout, diagnostic
+                                outcome = "ordinary Quit installed the update and kept the pending edit"
+                            else:
+                                assert "restarted into the update, pending edits survived" in outcome, diagnostic
+                                if mode == "background-retry":
+                                    assert "blocked restart because the description could not be saved" in contents, diagnostic
+                                    assert "retained the edit after Cancel; retrying the staged update" in contents, diagnostic
                         elif mode == "tampered-zip":
                             assert build == "6" and requested_zip, diagnostic
                             assert "confirmed Install Update" in contents and "Install and Relaunch" not in contents, diagnostic
