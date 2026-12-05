@@ -539,7 +539,7 @@ import SpriteKit
             restLabelWidth = TitleCard.size(rest).width
             titleExpanded = shown != rest || detail != nil
         }
-        zPosition = expanded ? 50 : 0
+        zPosition = expanded ? (selected ? 51 : 50) : 0
         if kind == .task && !up {
             let showChain = !(selected && titleExpanded)
             mooringChain.alpha = showChain ? (0.24 + depthNorm * 0.16) : 0

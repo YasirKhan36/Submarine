@@ -1207,6 +1207,9 @@ final class SeaView: SKView {
         fallingWithCue.removeAll()
         if let grab { nodes[grab.id]?.grip = 0 }
         endGrab()
+        bottleGrab = nil; taskInSky = false; bottleInSky = false
+        if bird.state == .approach || bird.state == .ready { bird.retreat(from: clock) }
+        if bottleBird.state == .approach || bottleBird.state == .ready { bottleBird.retreat(from: clock) }
         sub.clearCaptureGlint()
     }
     private var lastWheel: TimeInterval = 0
@@ -1390,6 +1393,22 @@ final class SeaView: SKView {
     func hoverExited() { hoveredID = nil; hoverViewPoint = nil; prevHoverWorld = nil }
 
     private func itemHit(at wp: CGPoint) -> (node: ThingNode, title: Bool)? {
+        // Expanded nodes have distinct draw priorities (selected above hovered). Test their
+        // visible titles and bodies in that same order before ordinary, unexpanded nodes.
+        let expanded = nodes.values.filter { !$0.leaving && !$0.carried && !$0.isHidden && $0.zPosition > 0 }
+            .sorted { $0.zPosition > $1.zPosition }
+        for node in expanded {
+            if node.labelWorldRect().contains(wp) { return (node, true) }
+            let extraMargin = mode == .chart ? max(10, 18 - node.r) : 10
+            if let stack = cachedLayout.stackOf[node.id], assembledStacks.contains(stack.id),
+               let top = nodes[stack.top], let lower = nodes[stack.bottom] {
+                let hit = BuoyLayout.handle(at: wp, top: CGPoint(x: top.x, y: top.y), topRadius: top.r,
+                                            bottom: CGPoint(x: lower.x, y: lower.y), bottomRadius: lower.r)
+                if hit == (node.id == stack.top) { return (node, false) }
+            } else if node.hitDistance(to: wp, extraMargin: extraMargin) != nil {
+                return (node, false)
+            }
+        }
         var best: (node: ThingNode, title: Bool)?
         var bestScore = CGFloat.greatestFiniteMagnitude
         for node in nodes.values where !node.leaving && !node.carried && !node.isHidden {
@@ -1433,6 +1452,7 @@ final class SeaView: SKView {
         if Tips.shared.open { Tips.shared.open = false }   // a click elsewhere rolls the tip back up
         if let pick = itemHit(at: worldPointer) {
             let hit = pick.node
+            fallingWithCue.remove(hit.id)
             catchFloater(hit)
             model.selectedID = hit.id
             // In the popup a double-click opens anything in the full window. Hauling a deep item up is never a
@@ -1448,7 +1468,7 @@ final class SeaView: SKView {
             grab = Grab(id: hit.id, start: pointer, startPointerY: worldPointer.y, startNodeY: hit.y,
                         offset: CGVector(dx: worldPointer.x - hit.x, dy: worldPointer.y - hit.y),
                         attached: hit.kind == .task && hit.wasUp,
-                        secondClick: sameSecondClick, titleOnly: (pick.title && surfaceThing != nil) || (displayedStack != nil && stack == nil),
+                        secondClick: sameSecondClick, titleOnly: displayedStack != nil && stack == nil,
                         surfaceThing: surfaceThing, stack: stack)
             if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                 let atSurface = hit.kind == .task && hit.wasUp
@@ -2405,14 +2425,14 @@ final class SeaView: SKView {
                 if !node.bayOpened {
                     node.bayOpened = true
                     sub.openBay(flash: node.fromHatch ? 0.24 : 1)
-                    if !node.fromHatch || !reduceMotion { bubbles(at: bay, count: node.fromHatch ? 3 : 9, spread: 10) }
+                    if !node.fromHatch || !reduceMotion { bubbles(at: bay, count: node.fromHatch ? 6 : 9, spread: 10) }
                     if !node.fromHatch { shake(1.2) }
                 }
                 if age < 0.45 {
                     let p = CGFloat(age / 0.45)
                     node.x = bay.x; node.y = bay.y + p * (8 + r * 0.7); node.vx = 0; node.vy = 0
                     node.popScale = node.fromHatch
-                        ? (reduceMotion ? 1 : 0.28 + 0.72 * (1 - pow(1 - p, 3)))
+                        ? (reduceMotion ? 1 : 0.28 + 0.72 * (1 - pow(1 - p, 3) + 0.06 * sin(p * .pi)))
                         : 0.15 + 0.85 * Self.easeOutBack(p)
                     node.unfurl = node.kind == .idea ? p * 0.3 : 1
                     node.draw(clock: clock, onSurface: false, waveSlope: 0)
@@ -2483,7 +2503,7 @@ final class SeaView: SKView {
                 let damp: CGFloat = under ? 9 : 6
                 a.dx -= node.vx * damp; a.dy -= node.vy * damp
                 let dropY = max(dragTop, g.startNodeY + (worldPointer.y - g.startPointerY))   // exactly what release will write
-                if under && !(node.kind == .idea && dropY < mindsY + 18) && dropY > waterY + 22 && node.y > waterY + 22 {
+                if g.movingPair == nil && under && !(node.kind == .idea && dropY < mindsY + 18) && dropY > waterY + 22 && node.y > waterY + 22 {
                     let f = fathom(atDeepY: dropY)
                     dragFathom = f
                     let dragBelow = f >= 1.0
@@ -2870,9 +2890,9 @@ final class SeaView: SKView {
             let up = lay.isUp[t.id] ?? Sea.isUp(t, now: now)
             let r = radius(t, k: lay.k, up: up)
             let target = rest(t, x: lay.restX[t.id] ?? W / 2, r: r, now: now, phase: node.phase, ideaSwim: lay.ideaSwim, cachedUp: up, cachedFathom: lay.fathom[t.id])
-            if isSceneVisible, !seenArrivals.contains(t.id), let arrival = model.arrivals[t.id] {
+            if isSceneVisible, let arrival = model.arrivals[t.id], !arrival.consumed.contains(mode.hatchIndex) {
                 seenArrivals.insert(t.id)
-                model.markArrivalShown(t.id)
+                model.markArrivalShown(t.id, generation: arrival.generation, scene: mode)
                 // The submarine releases it from its bay; it floats up or sinks to where it belongs.
                 node.birth = clock + (arrival.external ? 0.9 : 0.3)   // from outside: the sub hears it first; from the hatch: let the box close
                 node.fromHatch = arrival.captureSource != nil

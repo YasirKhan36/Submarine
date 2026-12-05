@@ -7,6 +7,7 @@ import SpriteKit
         defer { try? FileManager.default.removeItem(at: root) }
         try storage(root.appendingPathComponent("storage"))
         try failedDescriptionRetry(root.appendingPathComponent("retry"))
+        try arrivals(root.appendingPathComponent("arrivals"))
         try scene(root.appendingPathComponent("scene"))
         try headlamp(root.appendingPathComponent("headlamp-popup"), mode: .popup)
         try headlamp(root.appendingPathComponent("headlamp-chart"), mode: .chart)
@@ -35,6 +36,27 @@ import SpriteKit
         let savedDescriptions = try store.readDescriptions()
         precondition(savedDescriptions[item.id] == "Unsaved description")
         print("PASS: failed description autosave survives unrelated writes and succeeds on retry")
+    }
+
+    @MainActor static func arrivals(_ root: URL) throws {
+        let model = SeaModel(store: Store(url: root.appendingPathComponent("sea.json")))
+        let id = UUID()
+        model.popupVisible = true
+        let first = SeaModel.Arrival(external: false, captureSource: .popup)
+        model.arrivals[id] = first
+        model.markArrivalShown(id, generation: first.generation, scene: .chart)
+        model.markArrivalShown(id, generation: first.generation, scene: .chart)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.65))
+        precondition(model.arrivals[id]?.generation == first.generation, "wait for the visible source")
+        let next = SeaModel.Arrival(external: false, captureSource: .popup)
+        model.arrivals[id] = next
+        model.markArrivalShown(id, generation: first.generation, scene: .popup)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.65))
+        precondition(model.arrivals[id]?.generation == next.generation, "old timers cannot retire a new arrival")
+        model.markArrivalShown(id, generation: next.generation, scene: .popup)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.65))
+        precondition(model.arrivals[id] == nil, "the source consumed the current arrival")
+        print("PASS: per-scene arrival consumption and generation-safe retirement")
     }
 
     /// Dragging the knob up fits more days into the glance, saves it, never selects or moves a buoy; letting go near a
@@ -334,6 +356,42 @@ import SpriteKit
         precondition(parsed("Feed the monster due monday") == ("Feed the monster", "", true))
         precondition(Capture.date(from: "fri: bring the card") == nil && Capture.date(from: "monster") == nil)
         print("PASS: popup-size sea rendered four pairs and two singles with distinct handles, separate word-wrapped title hit areas, and hatch clearance")
+
+        // Force a body underneath the selected, foreground title; the visible title wins.
+        model.selectedID = loneA.id; advance(2)
+        let foreground = buoy(loneA).labelWorldRect()
+        let underneath = buoy(loneB)
+        let savedPosition = CGPoint(x: underneath.x, y: underneath.y)
+        underneath.x = foreground.midX; underneath.y = foreground.midY
+        click(CGPoint(x: foreground.midX, y: foreground.midY))
+        precondition(model.selectedID == loneA.id, "foreground title must win over the body beneath")
+        underneath.x = savedPosition.x; underneath.y = savedPosition.y
+        advance(10)
+        // A plain title click selects; dragging the same title moves the surfaced buoy.
+        let title = buoy(loneA).labelWorldRect()
+        let titlePoint = CGPoint(x: title.midX, y: title.midY)
+        click(titlePoint)
+        precondition(model.selectedID == loneA.id)
+        let oldX = buoy(loneA).x
+        send(.leftMouseDown, at: titlePoint)
+        let shifted = CGPoint(x: titlePoint.x + 45, y: titlePoint.y)
+        send(.leftMouseDragged, at: shifted); advance(20)
+        precondition(abs(buoy(loneA).x - oldX) > 5, "title drag must move the buoy")
+        send(.leftMouseDragged, at: titlePoint); advance(20)
+        send(.leftMouseUp, at: titlePoint); advance(70)
+        precondition(model.buoyStacks.count == 4, "title drag must leave the singles separate")
+        // A pair dragged underwater never advertises a per-buoy depth placement.
+        model.selectedID = nil; advance(3)
+        let pairStart = center(buoy(bottoms[0]))
+        let pairDeep = CGPoint(x: pairStart.x, y: pairStart.y + 100)
+        send(.leftMouseDown, at: pairStart)
+        precondition(model.selectedID == bottoms[0].id, "pair test must grab its bottom")
+        send(.leftMouseDragged, at: pairDeep)
+        advance(30)
+        precondition(ocean.dragFathom == nil, "pairs cannot preview a sink")
+        send(.leftMouseUp, at: pairDeep); advance(180)
+        precondition(model.buoyStacks.count == 4, "pair release must keep the stack")
+        precondition(seated(buoy(tops[0]), on: buoy(bottoms[0])), "pair must reseat")
 
         // Sliding across a buoy and letting go somewhere else leaves both single.
         let passing = center(buoy(loneB))

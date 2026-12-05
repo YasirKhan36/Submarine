@@ -13,7 +13,7 @@ import SwiftUI
         /// The buoy that rode on top, so the toast can name both.
         var rider: Thing? = nil
     }
-    struct Arrival { let external: Bool; var captureSource: SeaScene.Mode? = nil; var shown = false }
+    struct Arrival { let external: Bool; var captureSource: SeaScene.Mode? = nil; let generation = UUID(); var consumed: Set<Int> = [] }
 
     private struct PendingPatch {
         var kind: Kind?
@@ -164,12 +164,25 @@ import SwiftUI
         } catch { problem = "Couldn't read \(store.url.path). Fix or move it; Submarine won't write over it."; readOnly = true }
     }
 
-    func markArrivalShown(_ id: UUID) {
-        guard var arrival = arrivals[id], !arrival.shown else { return }
-        arrival.shown = true
+    func markArrivalShown(_ id: UUID, generation: UUID, scene: SeaScene.Mode) {
+        guard var arrival = arrivals[id], arrival.generation == generation else { return }
+        guard arrival.consumed.insert(scene.hatchIndex).inserted else { return }
         arrivals[id] = arrival
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            if self?.arrivals[id]?.shown == true { self?.arrivals.removeValue(forKey: id) }
+            self?.retireArrival(id, generation: generation)
+        }
+    }
+
+    private func retireArrival(_ id: UUID, generation: UUID) {
+        guard let arrival = arrivals[id], arrival.generation == generation else { return }
+        if let source = arrival.captureSource,
+           !arrival.consumed.contains(source.hatchIndex),
+           (source == .popup ? popupVisible : windowVisible) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.retireArrival(id, generation: generation)
+            }
+        } else {
+            arrivals.removeValue(forKey: id)
         }
     }
 
@@ -2207,6 +2220,24 @@ struct DiveSpec: View {
                                       hasDeadline: t.due != nil,
                                       showFloater: t.kind == .idea,
                                       onPlacementEnded: { model.finishBuoyancyEdit(t.id, wasUp: $0) })
+                    }
+                    if t.kind == .task {
+                        if let stack = model.buoyStacks.first(where: { $0.members.contains(t.id) }),
+                           let drag = model.stackDrag(stack) {
+                            Button("Unstack") { _ = model.peelBuoy(drag) }
+                        } else if up && !model.buoyStacks.contains(where: { $0.members.contains(t.id) }) {
+                            let partners = model.things.filter { other in
+                                Sea.isUp(other) && BuoyStack.compatible(t, other, calendar: .current) &&
+                                !model.buoyStacks.contains(where: { $0.members.contains(other.id) })
+                            }
+                            if !partners.isEmpty {
+                                Menu("Stack on") {
+                                    ForEach(partners) { partner in
+                                        Button(partner.title) { _ = model.linkBuoys(top: t, bottom: partner) }
+                                    }
+                                }
+                            }
+                        }
                     }
                     deadlineRow(t)
                     Rectangle().fill(Ink.hairline).frame(height: 1)
