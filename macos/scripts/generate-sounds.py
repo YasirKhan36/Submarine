@@ -1,161 +1,109 @@
-"""Regenerate Submarine's interaction sounds with only the Python standard library."""
+"""Download CC0 recordings and render the small WAV edits shipped by Submarine."""
 
+import argparse
 import math
 from pathlib import Path
-import random
 import struct
+import subprocess
+from urllib.request import urlopen
 import wave
 
 
 RATE = 24_000
 SOUNDS = Path(__file__).resolve().parents[1] / "Sounds"
+PREVIEWS = "https://cdn.freesound.org/previews/"
+SOURCES = {
+    "cork": "875/875426_16682330-hq.mp3",
+    "cloth": "584/584866_9735996-hq.mp3",
+    "cloth-soft": "493/493501_9961300-hq.mp3",
+    "hydrophone": "852/852167_18763192-hq.mp3",
+    "water": "431/431627_2363418-hq.mp3",
+    "swish": "154/154648_2592500-hq.mp3",
+    "lever": "403/403560_3012788-hq.mp3",
+    "clasp": "822/822397_14007850-hq.mp3",
+    "latch": "815/815491_13504080-hq.mp3",
+    "bubble": "395/395556_2247456-hq.mp3",
+    "splash": "451/451126_2927958-hq.mp3",
+    "sonar": "32/32093_114160-hq.mp3",
+}
+
+# Source, start and duration in seconds, high-pass and low-pass in Hz, peak and RMS ceilings in dBFS.
+EDITS = {
+    "drop":     ("cork",        0.116, 0.104,  90, 1750, -25, -37),
+    "drop-2":   ("cork",        0.516, 0.110,  95, 1600, -25, -37),
+    "drop-3":   ("cork",        4.107, 0.106,  95, 1700, -25, -37),
+    "settle":   ("cloth-soft",  0.122, 0.214, 215, 3200, -23, -35),
+    "settle-2": ("cloth",      17.291, 0.207, 240, 3000, -23, -35),
+    "drift":    ("swish",       7.340, 0.219, 160, 1850, -26, -38),
+    "drift-2":  ("swish",      22.080, 0.214, 160, 1850, -26, -38),
+    "restore":  ("clasp",       0.072, 0.119, 220, 3150, -25, -37),
+    "restore-2": ("latch",      2.370, 0.126, 190, 2900, -25, -37),
+    "lift":     ("lever",       0.184, 0.144, 200, 1450, -26, -38),
+    "lift-2":   ("lever",       2.775, 0.141, 190, 1500, -26, -38),
+    "sink":     ("bubble",      0.564, 0.171,  95,  760, -27, -39),
+    "sink-2":   ("bubble",      1.371, 0.161,  95,  815, -27, -39),
+    "dive":     ("hydrophone",  1.695, 0.234, 145,  560, -26, -38),
+    "dive-2":   ("hydrophone", 18.710, 0.226, 145,  590, -26, -38),
+    "emerge":   ("water",       4.376, 0.192, 280, 3400, -26, -38),
+    "emerge-2": ("splash",      0.007, 0.186, 280, 3150, -26, -38),
+    "sonar":    ("sonar",       0.014, 0.225, 325, 1650, -28, -40),
+}
 
 
-def fade(time, duration, attack, release):
-    if not 0 <= time < duration:
-        return 0.0
-    edge = min(1.0, time / attack, (duration - time) / release)
-    return math.sin(math.pi * edge / 2) ** 2
+def read_source(name, cache):
+    wav = cache / f"{name}.wav"
+    if not wav.exists():
+        mp3 = cache / f"{name}.mp3"
+        if not mp3.exists():
+            with urlopen(PREVIEWS + SOURCES[name], timeout=30) as response:
+                mp3.write_bytes(response.read())
+        subprocess.run(["afconvert", "-f", "WAVE", "-d", f"LEI16@{RATE}", "-c", "1",
+                        str(mp3), str(wav)], check=True)
+    with wave.open(str(wav), "rb") as source:
+        assert (source.getnchannels(), source.getsampwidth(), source.getframerate()) == (1, 2, RATE)
+        count = source.getnframes()
+        return struct.unpack(f"<{count}h", source.readframes(count))
 
 
-def bubble(time, delay, duration, start_hz, end_hz):
-    elapsed = time - delay
-    if not 0 <= elapsed < duration:
-        return 0.0
-    # A curved pitch sweep follows a resonating bubble as it expands or rises.
-    sweep = math.log(end_hz / start_hz) / duration
-    phase = math.tau * start_hz * math.expm1(sweep * elapsed) / sweep
-    return (
-        fade(elapsed, duration, 0.009, 0.044)
-        * math.exp(-3.2 * elapsed / duration)
-        * (math.sin(phase) + 0.14 * math.sin(2 * phase))
-    )
+def filter_band(samples, low, high):
+    highpass_step = 1 - math.exp(-math.tau * low / RATE)
+    lowpass_step = 1 - math.exp(-math.tau * high / RATE)
+    baseline = samples[0]
+    first_stage = second_stage = 0.0
+    out = []
+    for sample in samples:
+        baseline += highpass_step * (sample - baseline)
+        first_stage += lowpass_step * (sample - baseline - first_stage)
+        second_stage += lowpass_step * (first_stage - second_stage)
+        out.append(second_stage)
+    return out
 
 
-def drop(time, noise):
-    return (
-        bubble(time, 0.0, 0.127, 560, 255)
-        + 0.22 * bubble(time, 0.042, 0.101, 768, 398)
-        + 0.43 * noise * fade(time, 0.126, 0.013, 0.078) * math.exp(-9 * time)
-    )
+def render(name, source, start, duration, low, high, peak_db, rms_db):
+    first, count = round(start * RATE), round(duration * RATE)
+    samples = filter_band(source[first:first + count], low, high)
+    attack = round(0.010 * RATE)
+    release = round(min(0.062, duration * 0.36) * RATE)
+    for index, sample in enumerate(samples):
+        edge = min(1, index / attack, (count - index - 1) / release)
+        samples[index] = sample * math.sin(math.pi * edge / 2) ** 2
 
-
-def dive(time, noise):
-    return (
-        1.65 * noise * fade(time, 0.288, 0.036, 0.176)
-        + 0.56 * bubble(time, 0.028, 0.215, 320, 137)
-        + 0.21 * bubble(time, 0.064, 0.151, 465, 215)
-        + 0.12 * bubble(time, 0.113, 0.127, 545, 285)
-    )
-
-
-def emerge(time, noise):
-    # The same low watery palette as a dive, but rising toward the surface.
-    return (
-        1.50 * noise * fade(time, 0.270, 0.042, 0.158)
-        + 0.56 * bubble(time, 0.025, 0.205, 137, 320)
-        + 0.21 * bubble(time, 0.060, 0.150, 215, 465)
-        + 0.12 * bubble(time, 0.105, 0.125, 285, 545)
-    )
-
-
-def wooden_release(time):
-    if time < 0:
-        return 0.0
-    modes = 0.76 * math.sin(math.tau * 367 * time)
-    modes += 0.22 * math.exp(-8 * time) * math.sin(math.tau * 603 * time)
-    modes += 0.08 * math.exp(-22 * time) * math.sin(math.tau * 935 * time)
-    return modes * fade(time, 0.214, 0.012, 0.085) * math.exp(-14 * time)
-
-
-def settle(time, noise):
-    # An airy wing movement into a warm wooden resonance.
-    wings = noise * (1.1 * fade(time, 0.085, 0.019, 0.055) +
-                     0.35 * fade(time - 0.048, 0.103, 0.027, 0.06))
-    return wings + wooden_release(time - 0.028)
-
-
-def lift(time, noise):
-    return (
-        0.46 * noise * fade(time, 0.174, 0.026, 0.092)
-        + 0.74 * bubble(time, 0.016, 0.198, 260, 533)
-        + 0.23 * bubble(time, 0.077, 0.143, 508, 670)
-    )
-
-
-def sink(time, noise):
-    # Lift's two resonances travel downward, with a similarly brief water rush.
-    return (
-        0.46 * noise * fade(time, 0.174, 0.032, 0.092)
-        + 0.74 * bubble(time, 0.016, 0.198, 533, 260)
-        + 0.23 * bubble(time, 0.077, 0.143, 670, 508)
-    )
-
-
-def restore(time, noise):
-    # A small rising wooden note and breath return the settled or drifting item.
-    return (
-        0.52 * noise * fade(time, 0.170, 0.034, 0.105)
-        + 0.72 * bubble(time, 0.022, 0.188, 260, 367)
-        + 0.17 * bubble(time, 0.075, 0.130, 410, 603)
-    )
-
-
-def drift(time, noise):
-    # The return cue's lower, falling counterpart leaves without a hard impact.
-    return (
-        0.48 * noise * fade(time, 0.185, 0.040, 0.120)
-        + 0.58 * bubble(time, 0.020, 0.195, 367, 230)
-        + 0.13 * bubble(time, 0.070, 0.135, 603, 380)
-    )
-
-
-def sonar_ring(time, duration):
-    if not 0 <= time < duration:
-        return 0.0
-    phase = math.tau * (580 * time - 18 * time ** 2)
-    return (
-        fade(time, duration, 0.018, 0.073)
-        * math.exp(-14 * time)
-        * (math.sin(phase) + 0.095 * math.sin(2 * phase) + 0.07 * math.sin(math.tau * 592 * time))
-    )
-
-
-def sonar(time, _noise):
-    return sonar_ring(time, 0.245) + 0.12 * sonar_ring(time - 0.112, 0.196)
-
-
-def render(sound, duration, peak_db, noise_band):
-    random_source = random.Random(58328)
-    low_hz, high_hz = noise_band
-    fast_rate = 1 - math.exp(-math.tau * high_hz / RATE)
-    slow_rate = 1 - math.exp(-math.tau * low_hz / RATE)
-    fast = slow = 0.0
-    samples = []
-    for index in range(round(duration * RATE)):
-        raw = random_source.uniform(-1, 1)
-        fast += fast_rate * (raw - fast)
-        slow += slow_rate * (raw - slow)
-        samples.append(sound(index / RATE, fast - slow))
-
-    scale = 32767 * 10 ** (peak_db / 20) / max(map(abs, samples))
-    pcm = [round(sample * scale) for sample in samples]
-    assert pcm[0] == pcm[-1] == 0
-    with wave.open(str(SOUNDS / f"{sound.__name__}.wav"), "wb") as output:
-        output.setnchannels(1)
-        output.setsampwidth(2)
-        output.setframerate(RATE)
-        output.writeframes(struct.pack(f"<{len(pcm)}h", *pcm))
+    peak = max(map(abs, samples))
+    rms = math.sqrt(sum(sample ** 2 for sample in samples) / count)
+    ceiling = 32767 * 10 ** (peak_db / 20)
+    gain = min(2.4 * ceiling / peak, 32767 * 10 ** (rms_db / 20) / rms)
+    pcm = [round(ceiling * math.tanh(sample * gain / ceiling)) for sample in samples]
+    with wave.open(str(SOUNDS / f"{name}.wav"), "wb") as output:
+        output.setparams((1, 2, RATE, 0, "NONE", "not compressed"))
+        output.writeframes(struct.pack(f"<{count}h", *pcm))
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cache", type=Path, default=SOUNDS.parents[1] / ".build" / "sound-edit-sources")
+    args = parser.parse_args()
+    args.cache.mkdir(parents=True, exist_ok=True)
     SOUNDS.mkdir(exist_ok=True)
-    render(drop, 0.146, -21.0, (355, 2260))
-    render(settle, 0.244, -20.0, (520, 2140))
-    render(lift, 0.224, -22.0, (320, 1730))
-    render(dive, 0.292, -23.0, (150, 1130))
-    render(sonar, 0.310, -24.0, (150, 1130))
-    render(emerge, 0.274, -23.0, (150, 1130))
-    render(sink, 0.224, -22.0, (320, 1730))
-    render(restore, 0.214, -22.0, (520, 2140))
-    render(drift, 0.219, -23.0, (520, 2140))
+    materials = {name: read_source(name, args.cache) for name in SOURCES}
+    for name, (source, *settings) in EDITS.items():
+        render(name, materials[source], *settings)

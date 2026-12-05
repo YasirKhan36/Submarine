@@ -10,8 +10,26 @@ import Foundation
             switch self {
             case .sonar: return 0
             case .dive, .emerge: return 1
-            case .drop: return 2
-            case .settle, .drift, .restore, .lift, .sink: return 3
+            case .drop, .lift, .sink: return 2
+            case .settle, .drift, .restore: return 3
+            }
+        }
+
+        var takeCount: Int {
+            switch self {
+            case .drop: return 3
+            case .sonar: return 1
+            default: return 2
+            }
+        }
+
+        var repeatDelay: TimeInterval {
+            switch self {
+            case .drop: return 0.55
+            case .settle, .drift, .restore: return 0.65
+            case .lift, .sink: return 1.0
+            case .dive, .emerge: return 1.25
+            case .sonar: return 1.6
             }
         }
 
@@ -25,7 +43,7 @@ import Foundation
     private let preferenceKey = "soundEffectsEnabled"
     private var current: (cue: Cue, player: AVAudioPlayer)?
     private var fadingPlayer: AVAudioPlayer?
-    private var lastSonarTime: TimeInterval = -.infinity
+    private var lastPlayed: [Cue: (time: TimeInterval, take: Int)] = [:]
 
     @Published var enabled: Bool {
         didSet {
@@ -38,7 +56,7 @@ import Foundation
                 fadingPlayer?.stop()
                 current = nil
                 fadingPlayer = nil
-                lastSonarTime = -.infinity
+                lastPlayed.removeAll()
             }
         }
     }
@@ -48,10 +66,13 @@ import Foundation
     func play(_ cue: Cue) {
         guard enabled else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        guard cue != .sonar || now - lastSonarTime >= 0.75 else { return }
+        let previous = lastPlayed[cue]
+        guard previous.map({ now - $0.time >= cue.repeatDelay }) ?? true else { return }
+        let take = previous.map { ($0.take + 1) % cue.takeCount } ?? 0
+        let name = take == 0 ? cue.rawValue : "\(cue.rawValue)-\(take + 1)"
         let playing = current.flatMap { $0.player.isPlaying ? $0 : nil }
         guard playing.map({ cue.canReplace($0.cue) }) ?? true,
-              let url = Bundle.main.url(forResource: cue.rawValue, withExtension: "wav", subdirectory: "Sounds"),
+              let url = Bundle.main.url(forResource: name, withExtension: "wav", subdirectory: "Sounds"),
               let next = try? AVAudioPlayer(contentsOf: url), next.play() else { return }
 
         // Give a more important action or a reversal immediate feedback with a short fade.
@@ -61,6 +82,6 @@ import Foundation
             fadingPlayer = playing.player
         }
         current = (cue, next)
-        if cue == .sonar { lastSonarTime = now }
+        lastPlayed[cue] = (now, take)
     }
 }
