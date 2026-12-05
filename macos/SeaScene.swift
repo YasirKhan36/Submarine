@@ -9,6 +9,12 @@ import SpriteKit
 
 final class SeaView: SKView {
     private var hoverArea: NSTrackingArea?
+    override var isPaused: Bool { didSet { if isPaused { (scene as? SeaScene)?.cancelTransientFeedback() } } }
+    override var isHidden: Bool { didSet { if isHidden { (scene as? SeaScene)?.cancelTransientFeedback() } } }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { (scene as? SeaScene)?.cancelTransientFeedback() }
+    }
     override func scrollWheel(with event: NSEvent) { (scene as? SeaScene)?.scroll(event) }
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -25,7 +31,11 @@ final class SeaView: SKView {
 
 
 @MainActor final class SeaScene: SKScene {
-    enum Mode { case popup, chart }
+    enum Mode {
+        case popup, chart
+
+        var hatchIndex: Int { self == .popup ? 0 : 1 }
+    }
     let mode: Mode
     let model: SeaModel
 
@@ -1189,6 +1199,15 @@ final class SeaView: SKView {
     private var camY: CGFloat = 0, camV: CGFloat = 0, press: CGFloat = 0
     private var depthMode = Depth.above
     private var camAnim: (from: CGFloat, to: CGFloat, start: TimeInterval, duration: TimeInterval, plunge: Bool)?
+    private var breachCueGeneration = 0
+    private var fallingWithCue: Set<UUID> = []
+    func cancelTransientFeedback() {
+        breachCueGeneration += 1
+        fallingWithCue.removeAll()
+        if let grab { nodes[grab.id]?.grip = 0 }
+        endGrab()
+        sub.clearCaptureGlint()
+    }
     private var lastWheel: TimeInterval = 0
     private var gestureMayBreach = false
     private var ceilingSince: TimeInterval = 0
@@ -1254,20 +1273,28 @@ final class SeaView: SKView {
         }
     }
 
-    private func plunge() {
+    private func plunge(playCue: Bool = true) {
         camAnim = (camY, camTopUnder + 30, clock, 0.55, true); press = 0; depthMode = .under
         if !dived { dived = true; UserDefaults.standard.set(true, forKey: "hasDived") }
         NotificationCenter.default.post(name: Tips.didDive, object: nil)
+        if playCue { SoundEffects.shared.play(.dive) }
         waterSurface.heave(power: 135)
         splash(at: W / 2, power: 520); shake(7); bubbles(at: CGPoint(x: W / 2, y: waterY + 40), count: 38, spread: 280)
     }
-    private func breach() {
+    private func breach(playCue: Bool = true) {
         camAnim = (camY, 0, clock, 0.5, false); press = 0; depthMode = .above; shake(4)
         bubbles(at: CGPoint(x: W / 2, y: waterY + 20), count: 18, spread: 240)
+        breachCueGeneration += 1
+        let cueGeneration = breachCueGeneration
+        let started = ProcessInfo.processInfo.systemUptime
         run(.sequence([.wait(forDuration: 0.38), .run { [weak self] in
             guard let self else { return }
             self.waterSurface.heave(power: -115)
             self.splash(at: self.W / 2, power: 300)
+            if playCue && self.breachCueGeneration == cueGeneration && self.isSceneVisible
+                && ProcessInfo.processInfo.systemUptime - started < 0.8 {
+                SoundEffects.shared.play(.emerge)
+            }
         }]))
     }
 
@@ -1315,6 +1342,21 @@ final class SeaView: SKView {
             return (CGPoint(x: buoy.x, y: buoy.y), true)
         }
         return (grab?.moved == true ? worldPointer : hoverWorld, false)
+    }
+
+    private func canTow(_ node: ThingNode) -> Bool {
+        guard !node.wasUp, !node.drifting else { return false }
+        if node.kind == .task && bird.state == .ready && bird.targetID == node.id { return false }
+        return isPointOnSubHull(worldPointer) || isPointOnSubHull(CGPoint(x: node.x, y: node.y))
+    }
+
+    private func endGrab() {
+        if let grab, let node = nodes[grab.id], node.drifting {
+            node.drifting = false
+            node.alpha = node.searchFade
+        }
+        grab = nil; prevDragWorld = nil; wasDragBelowThermocline = nil
+        sub.towReady = false
     }
 
     private func viewPoint(_ event: NSEvent) -> CGPoint { let p = event.location(in: self); return CGPoint(x: p.x, y: -p.y) }
@@ -1378,6 +1420,7 @@ final class SeaView: SKView {
     override func mouseDown(with event: NSEvent) {
         lastActive = clock
         if mode == .chart && model.previewDaysOffset > 0 { model.previewDaysOffset = 0; model.previewScrubbing = false }
+        endGrab()
         pointer = viewPoint(event)
         prevDragWorld = worldPointer
         revealing = nil
@@ -1406,10 +1449,13 @@ final class SeaView: SKView {
                         attached: hit.kind == .task && hit.wasUp,
                         secondClick: sameSecondClick, titleOnly: (pick.title && surfaceThing != nil) || (displayedStack != nil && stack == nil),
                         surfaceThing: surfaceThing, stack: stack)
-            hit.vy += hit.kind == .task && hit.wasUp ? 70 : 25
-            if hit.kind == .task && hit.wasUp {
-                ripple(at: hit.x)
-                waterSurface.impulse(atWorldX: hit.x, velocity: 72, radius: max(18, hit.r * 1.4))
+            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                let atSurface = hit.kind == .task && hit.wasUp
+                hit.vy += atSurface ? 70 : 25
+                if atSurface {
+                    ripple(at: hit.x)
+                    waterSurface.impulse(atWorldX: hit.x, velocity: 72, radius: max(18, hit.r * 1.4))
+                }
             }
             return
         }
@@ -1519,10 +1565,7 @@ final class SeaView: SKView {
     override func mouseUp(with event: NSEvent) {
         lastActive = clock
         pointer = viewPoint(event)
-        defer {
-            grab = nil
-            prevDragWorld = nil; wasDragBelowThermocline = nil
-        }
+        defer { endGrab() }
         if rulerGrab != nil { rulerReleased(); return }
         if let b = bottleGrab { bottleGrab = nil; bottleReleased(b); return }
         guard let g = grab, let node = nodes[g.id] else { lastClick = nil; return }
@@ -1582,7 +1625,7 @@ final class SeaView: SKView {
         if node.kind == .task && bird.state == .ready && bird.targetID == node.id { startCarry(node, from: bird); shake(2); return }
         if bird.state == .approach || bird.state == .ready { bird.retreat(from: clock) }
         // Tow-line ballast haul: releasing a dragged deep item directly onto the submarine hull launches it briskly up!
-        if !node.wasUp && (isPointOnSubHull(worldPointer) || isPointOnSubHull(CGPoint(x: node.x, y: node.y))) {
+        if canTow(node) {
             haulToSurface(node)
             return
         }
@@ -1860,6 +1903,7 @@ final class SeaView: SKView {
         lastActive = clock
         sub.pulseCabin()
         sonarFX.fire(from: sub.bowLensWorld, maxRadius: max(W, H) * 1.2)
+        SoundEffects.shared.play(.sonar)
         NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
     }
 
@@ -1888,7 +1932,7 @@ final class SeaView: SKView {
 
         bubbles(at: CGPoint(x: node.x, y: node.y), count: 14, spread: 18)
         planktonWake.spawn(at: CGPoint(x: node.x, y: node.y), velocity: CGVector(dx: 0, dy: -90), count: 6)
-        model.update(node.id) { Sea.surface(&$0) }
+        if model.update(node.id, { Sea.surface(&$0) }) { SoundEffects.shared.play(.lift) }
         node.traveling = true
         node.hauling = true
         node.travelStart = clock
@@ -1909,26 +1953,30 @@ final class SeaView: SKView {
         if node.kind == .idea { nerves[node.id] = .caught(since: clock) }   // ...and, just let go of, it stays put a moment
         if node.kind == .idea && y < waterY - 4 {
             NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
-            model.update(node.id) { $0.kind = .task; Sea.surface(&$0) }
+            if model.update(node.id, { $0.kind = .task; Sea.surface(&$0) }) { SoundEffects.shared.play(.lift) }
             node.vy = -200
             metamorphosisBurst(at: CGPoint(x: node.x, y: waterY))
             waterSurface.impulse(atWorldX: node.x, velocity: -195, radius: 34)
             splash(at: node.x, power: 340)
             return
         }
-        if y < waterY - 10 && detached { node.falling = true; return }
+        if y < waterY - 10 && detached {
+            fallingWithCue.insert(node.id)
+            node.falling = true
+            return
+        }
         // Where it started plus the pointer's travel (camera scrolling included): the same depth the dial showed.
         // Past a deadline's cap the pointer may go further than the node; Sea.place clamps that to "on the day".
         // It lands where you see it: `startNodeY` is where it was drawn (a floater's drift included), not its stored rest.
         let dropY = g.map { max(dragTop, $0.startNodeY + pointerDy) } ?? y
         if dropY > waterY + 22 && y > waterY + 22 && !(node.kind == .idea && dropY < mindsY + 18) {
             let f = fathom(atDeepY: dropY)
-            model.update(node.id) { Sea.place(&$0, atFathom: f) }
+            model.moveWithSurfaceCue(node.id) { Sea.place(&$0, atFathom: f) }
             if f >= 0.9 { siltPuff(at: CGPoint(x: node.x, y: node.y)) }
             else { bubbles(at: CGPoint(x: node.x, y: node.y), count: 5, spread: 14) }
             return
         }
-        model.update(node.id) { if !Sea.isUp($0) { Sea.surface(&$0) } }
+        model.moveWithSurfaceCue(node.id) { if !Sea.isUp($0) { Sea.surface(&$0) } }
     }
 
     private func letDrift(_ node: ThingNode) {
@@ -2199,7 +2247,7 @@ final class SeaView: SKView {
             subHomed = true
             publishHatch()
         }
-        if model.captureOpen && mode == .popup && depthMode == .under && camAnim == nil { breach() }
+        if model.captureOpen && mode == .popup && depthMode == .under && camAnim == nil { breach(playCue: false) }
         if let script = ScrollScript.shared { script.tick(scene: self, clock: clock) }
         updateCamera(dt)
         let targetStorm = CGFloat(lay.storm.values.max() ?? 0)
@@ -2291,6 +2339,7 @@ final class SeaView: SKView {
         wasViewBelowThermocline = viewBelowThermo
 
         let grabbedID = grab?.moved == true ? grab?.id : nil
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         dragFathom = nil
 
         // Cache Sonar Find match set whenever query or items change (O(1) set lookup per frame)
@@ -2351,24 +2400,29 @@ final class SeaView: SKView {
                 let age = clock - birth, bay = sub.bay
                 if age < 0 { node.isHidden = true; node.x = bay.x; node.y = bay.y; continue }
                 node.isHidden = false
-                if !node.bayOpened { node.bayOpened = true; sub.openBay(); bubbles(at: bay, count: 9, spread: 10); shake(1.2) }
+                if !node.bayOpened {
+                    node.bayOpened = true
+                    sub.openBay(flash: node.fromHatch ? 0.24 : 1)
+                    if !node.fromHatch || !reduceMotion { bubbles(at: bay, count: node.fromHatch ? 3 : 9, spread: 10) }
+                    if !node.fromHatch { shake(1.2) }
+                }
                 if age < 0.45 {
                     let p = CGFloat(age / 0.45)
                     node.x = bay.x; node.y = bay.y + p * (8 + r * 0.7); node.vx = 0; node.vy = 0
-                    node.popScale = 0.15 + 0.85 * Self.easeOutBack(p)
+                    node.popScale = node.fromHatch
+                        ? (reduceMotion ? 1 : 0.28 + 0.72 * (1 - pow(1 - p, 3)))
+                        : 0.15 + 0.85 * Self.easeOutBack(p)
                     node.unfurl = node.kind == .idea ? p * 0.3 : 1
                     node.draw(clock: clock, onSurface: false, waveSlope: 0)
                     node.clampLabels(leftBound: leftBound, rightBound: rightBound)
                     node.cloud.alpha = 0
                     continue
                 }
-                // Beat 3: release. The sub kicks back and a stamp says where it's headed.
+                // Release from the bay into the item's normal motion.
                 node.birth = nil; node.popScale = 1; node.traveling = true; node.travelStart = clock
                 node.vy = up ? -50 : 40; node.vx = -sub.facingSign * 30
                 node.trail.particleBirthRate = node.kind == .idea ? 12 : 22
-                sub.release()
-                let headedUp = target.y < node.y
-                _ = headedUp
+                if !node.fromHatch || !reduceMotion { sub.release(strength: node.fromHatch ? 0.24 : 1) }
             }
             var a = CGVector.zero
             let under = node.y > waterY
@@ -2444,7 +2498,8 @@ final class SeaView: SKView {
                 if node.y >= waveY(node.x, clock) - r * 0.18 && node.vy > 0 {
                     node.falling = false; splash(at: node.x, power: min(420, node.vy)); node.vy *= 0.25
                     // Always evaluate landing persistence against real time, never Tide Scrub preview state!
-                    if !realUp { model.update(t.id) { Sea.surface(&$0) } }
+                    let cueIsCurrent = fallingWithCue.remove(t.id) != nil && isSceneVisible
+                    if !realUp { model.moveWithSurfaceCue(t.id, playCue: cueIsCurrent) { Sea.surface(&$0) } }
                 }
             } else if node.traveling {
                 // Beat 4: the journey. Hauled items rocket smoothly up; buoys race up or sway down; blooms swim in pulses.
@@ -2572,7 +2627,13 @@ final class SeaView: SKView {
                     waterSurface.impulse(atWorldX: node.x, velocity: max(-95, min(95, node.vy * 0.85)), radius: max(16, node.r * 1.2))
                 }
             }
-            node.draw(clock: clock, onSurface: up && node.kind == .task && node.id != grabbedID, waveSlope: waterSurface.slope(atWorldX: node.x))
+            let isHeld = node.id == grabbedID
+            if isHeld || node.grip > 0 {
+                let target: CGFloat = isHeld && !reduceMotion ? 1 : 0
+                node.grip = reduceMotion ? 0 : node.grip + (target - node.grip) * (1 - CGFloat(exp(-dt * 25)))
+                if node.grip < 0.01 { node.grip = 0 }
+            }
+            node.draw(clock: clock, onSurface: up && node.kind == .task && !isHeld, waveSlope: waterSurface.slope(atWorldX: node.x))
             node.clampLabels(leftBound: leftBound, rightBound: rightBound)
             node.cloud.position = CGPoint(x: node.cloud.position.x + (node.x - node.cloud.position.x) * 0.06,
                                           y: -(waterY - cloudOffset - CGFloat(storm ?? 0) * 10 + CGFloat(sin(clock * 0.6 + node.phase)) * 1.6))
@@ -2588,6 +2649,13 @@ final class SeaView: SKView {
         fadeCoveredTitles()
         drawLeaders(lay)
         updateRuler(dt: dt)
+
+        if let grabbedID, let node = nodes[grabbedID], !node.isHidden, !node.leaving, !node.carried, isSceneVisible {
+            sub.towReady = canTow(node)
+        } else {
+            sub.towReady = false
+        }
+
         drawGhost(now: renderNow, layout: lay)
         if isSceneVisible {
             if !model.pendingSettles.isEmpty {
@@ -2784,6 +2852,7 @@ final class SeaView: SKView {
         }
         for (id, node) in nodes where !ids.contains(id) && !node.leaving {
             node.cloud.removeFromParent(); node.removeFromParent(); nodes[id] = nil
+            fallingWithCue.remove(id)
             forgetFloater(id)
             seenArrivals.remove(id)
             if hoveredID == id { hoveredID = nil }
@@ -2804,6 +2873,9 @@ final class SeaView: SKView {
                 model.markArrivalShown(t.id)
                 // The submarine releases it from its bay; it floats up or sinks to where it belongs.
                 node.birth = clock + (arrival.external ? 0.9 : 0.3)   // from outside: the sub hears it first; from the hatch: let the box close
+                node.fromHatch = arrival.captureSource != nil
+                // Both seas can animate the arrival, but only the hatch that saved it confirms the action.
+                if arrival.captureSource == mode { sub.acknowledgeCapture() }
                 if arrival.external { sub.ping() }
                 node.x = sub.bay.x; node.y = sub.bay.y; node.isHidden = true
             } else {
@@ -2898,9 +2970,9 @@ final class SeaView: SKView {
         if let grab, grab.moved, camAnim == nil {
             // Dragging near an edge pulls the view along, through the surface if needed.
             if pointer.y > H - dockHeight - 30 {
-                if depthMode == .above { press += 900 * dt; if press > plungeAt { plunge() } } else { camV += 900 * dt }
+                if depthMode == .above { press += 900 * dt; if press > plungeAt { plunge(playCue: false) } } else { camV += 900 * dt }
             } else if pointer.y < 44 && depthMode == .under {
-                if camY <= camTopUnder + 2 { press += 900 * dt; if press > breachAt { breach() } } else { camV -= 900 * dt }
+                if camY <= camTopUnder + 2 { press += 900 * dt; if press > breachAt { breach(playCue: false) } } else { camV -= 900 * dt }
             }
         }
         if let anim = camAnim {
@@ -3048,14 +3120,14 @@ final class SeaView: SKView {
         let lid = sub.hatchWorld
         let hatch = CGPoint(x: lid.x, y: lid.y - camY)
         lastPublishedHatch = hatch
-        let index = mode == .popup ? 0 : 1
+        let index = mode.hatchIndex
         if model.hatch[index] != hatch { model.hatch[index] = hatch }
     }
 
     private func publishHatch(screenPoint: CGPoint? = nil) {
         let hatch = screenPoint ?? CGPoint(x: dockX, y: subY - 20 * abs(sub.yScale))
         lastPublishedHatch = hatch
-        let index = mode == .popup ? 0 : 1
+        let index = mode.hatchIndex
         DispatchQueue.main.async { [model] in if model.hatch[index] != hatch { model.hatch[index] = hatch } }
     }
 

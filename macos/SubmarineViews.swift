@@ -13,7 +13,7 @@ import SwiftUI
         /// The buoy that rode on top, so the toast can name both.
         var rider: Thing? = nil
     }
-    struct Arrival { let external: Bool; var shown = false }
+    struct Arrival { let external: Bool; var captureSource: SeaScene.Mode? = nil; var shown = false }
 
     private struct PendingPatch {
         var kind: Kind?
@@ -186,15 +186,15 @@ import SwiftUI
     }
 
     /// Every change is a locked read-change-write of the shared file, so nothing an agent just wrote is lost.
-    private func apply(_ body: (inout SeaFile) -> Void, notify: Bool = true) {
-        guard !readOnly else { return }
+    @discardableResult private func apply(beforeWrite: () throws -> Void = {}, _ body: (inout SeaFile) -> Void, notify: Bool = true) -> Bool {
+        guard !readOnly else { return false }
         writeSoon?.cancel()
         writeSoon = nil
         let patches = pendingPatches
         pendingPatches.removeAll()
         do {
             let known = Set(things.map(\.id))
-            let out = try store.transactStamped { file in
+            let out = try store.transactStamped(beforeWrite: beforeWrite) { file in
                 for (id, patch) in patches {
                     file.update(id) { patch.apply(to: &$0) }
                 }
@@ -209,9 +209,11 @@ import SwiftUI
             things = out.file.things; gone = out.file.gone; problem = nil
             refreshBuoyStacks()
             if notify { onSeaChanged() }
+            return true
         } catch {
             if !patches.isEmpty { pendingPatches = patches }
             problem = "Couldn't save to \(store.url.path)"
+            return false
         }
     }
 
@@ -296,21 +298,63 @@ import SwiftUI
     /// Development aid only (see -HoldCapture): text the hatch starts with.
     var heldCaptureText: String?
 
-    func add(_ thing: Thing, description: String = "") {
-        arrivals[thing.id] = Arrival(external: false)
-        apply { $0.add(thing) }
+    /// Saves the thing and its description under one lock, description first: a failure leaves nothing saved, so
+    /// the hatch can keep the draft and a retry can't create a duplicate.
+    @discardableResult func add(_ thing: Thing, description: String = "", fromHatch source: SeaScene.Mode? = nil) -> Bool {
         let clean = Store.cleanDescription(description)
-        guard !clean.isEmpty, !readOnly else { return }
-        descriptions[thing.id] = clean
-        do { try store.setDescription(clean, for: thing.id); refreshDescriptions() }
-        catch { problem = "Couldn't save the description. Check \(store.descriptionsURL.path)." }
+        arrivals[thing.id] = Arrival(external: false, captureSource: source)
+        let saved = apply(beforeWrite: clean.isEmpty ? {} : store.descriptionWrite(clean, for: thing.id)) { $0.add(thing) }
+        guard saved else {
+            arrivals.removeValue(forKey: thing.id)
+            return false
+        }
+        if !clean.isEmpty { descriptions[thing.id] = clean }
+        return true
     }
 
-    func update(_ id: UUID, _ change: (inout Thing) -> Void) {
-        guard let current = things.first(where: { $0.id == id }) else { return }
+    @discardableResult func update(_ id: UUID, _ change: (inout Thing) -> Void) -> Bool {
+        guard let current = things.first(where: { $0.id == id }) else { return false }
         var copy = current; change(&copy)
-        guard copy != current else { return }
-        apply { $0.update(id, change) }
+        guard copy != current else { return false }
+        var changed = false
+        let saved = apply { file in
+            file.update(id) { thing in
+                let previous = thing
+                change(&thing)
+                changed = thing != previous
+            }
+        }
+        return saved && changed
+    }
+
+    func setSurfaced(_ up: Bool, for id: UUID) {
+        moveWithSurfaceCue(id) { thing in
+            if up {
+                Sea.surface(&thing)
+            } else if Sea.canSink(thing) {
+                Sea.letSink(&thing)
+            }
+        }
+    }
+
+    /// Compare the two states inside the locked update, where another writer's changes are visible.
+    func moveWithSurfaceCue(_ id: UUID, playCue: Bool = true, change: (inout Thing) -> Void) {
+        let now = Date()
+        var cue: SoundEffects.Cue?
+        let saved = update(id) { thing in
+            let wasUp = Sea.isUp(thing, now: now)
+            change(&thing)
+            let up = Sea.isUp(thing, now: now)
+            cue = up == wasUp ? nil : (up ? .lift : .sink)
+        }
+        if saved, playCue, let cue { SoundEffects.shared.play(cue) }
+    }
+
+    func finishBuoyancyEdit(_ id: UUID, wasUp: Bool) {
+        flushPendingWrites()
+        guard problem == nil, let thing = things.first(where: { $0.id == id }) else { return }
+        let up = Sea.isUp(thing)
+        if up != wasUp { SoundEffects.shared.play(up ? .lift : .sink) }
     }
 
     /// Update in-memory state immediately for typing/fader dragging, debouncing the disk write.
@@ -381,10 +425,14 @@ import SwiftUI
     }
 
     func remove(_ id: UUID, how: Gone.How) {
-        guard let thing = things.first(where: { $0.id == id }) else { return }
+        guard things.contains(where: { $0.id == id }) else { return }
+        var removed: Thing?
+        guard apply({ removed = $0.remove(id, how: how) }), let thing = removed else { return }
         if selectedID == id { selectedID = nil }
-        apply { $0.remove(id, how: how) }
-        if things.contains(where: { $0.id == id }) { return }
+        // A delayed removal can finish after the popup has closed.
+        if popupVisible || windowVisible {
+            SoundEffects.shared.play(how == .settled ? .settle : .drift)
+        }
         if how == .settled { NotificationCenter.default.post(name: Tips.didSettle, object: nil) }
         showUndo(LastGone(thing: thing, how: how))
     }
@@ -400,9 +448,11 @@ import SwiftUI
     func undo() {
         guard let last = lastGone else { return }
         if let stack = last.stack {
-            if changeStack({ try store.undoBuoyStack(stack) }) { lastGone = nil }
+            if changeStack({ try store.undoBuoyStack(stack) }) {
+                lastGone = nil
+                SoundEffects.shared.play(.restore)
+            }
         } else {
-            lastGone = nil
             restore(last.thing.id)
         }
     }
@@ -411,8 +461,22 @@ import SwiftUI
     func restore(_ id: UUID) {
         // Reconcile a removed partner before a single restore can make the pair live again.
         refreshBuoyStacks()
-        arrivals[id] = Arrival(external: false)
-        apply { $0.restore(id) }
+        let previousArrival = arrivals[id]
+        var restored = false
+        let saved = apply { file in
+            restored = file.restore(id) != nil
+            if restored { arrivals[id] = Arrival(external: false) }
+        }
+        guard saved && restored else {
+            if restored { arrivals[id] = previousArrival }
+            return
+        }
+        if lastGone?.thing.id == id {
+            lastGone = nil
+            clearGone?.cancel()
+            clearGone = nil
+        }
+        SoundEffects.shared.play(.restore)
     }
 
     func deleteForever(_ id: UUID) { apply { $0.deleteForever(id) } }
@@ -785,6 +849,7 @@ struct BuoyancyFader: View {
     var hasDeadline: Bool = false
     /// Ideas get one more step just above the Still Deep: the Floater band.
     var showFloater: Bool = false
+    var onPlacementEnded: ((Bool) -> Void)? = nil
     private let waterShare: CGFloat = 0.80
     @State private var dragBand: Int? = nil
     /// For a creature with no date, the deep end of the track is two real sections you can aim at: the Still Deep,
@@ -807,6 +872,7 @@ struct BuoyancyFader: View {
     }
     @State private var dragOnSurface: Bool? = nil
     @State private var dragInStill: Bool? = nil
+    @State private var startedOnSurface: Bool? = nil
 
     var body: some View {
         GeometryReader { geo in
@@ -913,6 +979,9 @@ struct BuoyancyFader: View {
                 DragGesture(minimumDistance: 0)
                     .onChanged { v in
                         let prevUp = dragOnSurface ?? surfaced
+                        if onPlacementEnded != nil && startedOnSurface == nil {
+                            startedOnSurface = prevUp
+                        }
                         let up = !allowSink || v.location.x > water + 3
                         dragOnSurface = up
                         if up != prevUp {
@@ -942,7 +1011,13 @@ struct BuoyancyFader: View {
                             dragBand = nil
                         }
                     }
-                    .onEnded { _ in dragOnSurface = nil; dragInStill = nil; dragBand = nil }
+                    .onEnded { _ in
+                        if let startedOnSurface { onPlacementEnded?(startedOnSurface) }
+                        startedOnSurface = nil
+                        dragOnSurface = nil
+                        dragInStill = nil
+                        dragBand = nil
+                    }
             )
             .animation(.spring(response: 0.22, dampingFraction: 0.74), value: surfaced)
             .animation(.spring(response: 0.22, dampingFraction: 0.74), value: sections)
@@ -1024,6 +1099,7 @@ struct CapturePanel: View {
     }
 
     @ObservedObject var model: SeaModel
+    let mode: SeaScene.Mode
     @State private var text = ""
     @State private var kind: Kind = .task
     @State private var buoyancy = 0.6
@@ -1430,9 +1506,11 @@ struct CapturePanel: View {
         guard canDrop else { return }
         var t = thing
         t.id = UUID(); t.sunkAt = .now; t.created = .now; t.updated = .now
+        // Keep the draft when the save fails: the problem shows in the hatch and Return tries again.
+        guard model.add(t, description: [parsed.description, detail].filter { !$0.isEmpty }.joined(separator: " · "), fromHatch: mode) else { return }
+        SoundEffects.shared.play(.drop)
         draftID = UUID()
         model.draft = nil
-        model.add(t, description: [parsed.description, detail].filter { !$0.isEmpty }.joined(separator: " · "))
         text = ""; detail = ""; carried = false; parsed = Capture.parse(""); due = nil; dateText = ""; dateBad = false; earlyDays = nil; showCalendar = false; touched = false; applyDefaults()
         withAnimation(.spring(response: 0.3)) { model.captureOpen = false }
     }
@@ -1563,15 +1641,15 @@ private struct PanelHeightKey: PreferenceKey {
 /// The panel anchored so its bottom edge sits just above the hatch; opening the deadline tray grows it upward.
 struct HatchAnchored: View {
     @ObservedObject var model: SeaModel
-    let index: Int
+    let mode: SeaScene.Mode
     @State private var panelHeight: CGFloat = 86
 
     var body: some View {
         GeometryReader { geo in
             let panelW = CapturePanel.width
             let margin: CGFloat = 12
-            let topMargin: CGFloat = index == 1 ? 34 : 8
-            let hatch = model.hatch[index]
+            let topMargin: CGFloat = mode == .chart ? 34 : 8
+            let hatch = model.hatch[mode.hatchIndex]
             let halfW = panelW / 2
             let x = min(max(hatch.x, halfW + margin), max(halfW + margin, geo.size.width - halfW - margin))
             let maxBottom = max(topMargin + panelHeight, geo.size.height - margin)
@@ -1581,7 +1659,7 @@ struct HatchAnchored: View {
                     .frame(width: panelW, height: bottomY)
                     .allowsHitTesting(false)
                     .overlay(alignment: .bottom) {
-                        CapturePanel(model: model)
+                        CapturePanel(model: model, mode: mode)
                             .background(GeometryReader { p in
                                 Color.clear.preference(key: PanelHeightKey.self, value: p.size.height)
                             })
@@ -1711,7 +1789,7 @@ struct PopupRoot: View {
     var body: some View {
         ZStack {
             SeaSpriteView(mode: .popup, model: model, paused: !model.popupVisible)
-            HatchAnchored(model: model, index: 0)
+            HatchAnchored(model: model, mode: .popup)
             VStack {
                 HStack {
                     UpdateReady(updates: updates)
@@ -1814,7 +1892,7 @@ struct WindowRoot: View {
                     ZStack {
                         SeaSpriteView(mode: .chart, model: model, paused: tab != .sea || !model.windowVisible, hidden: tab != .sea)
                             .ignoresSafeArea(.container, edges: .top)
-                        HatchAnchored(model: model, index: 1)
+                        HatchAnchored(model: model, mode: .chart)
                             .ignoresSafeArea(.container, edges: .top)
                         VStack { Spacer(); UndoToast(model: model, shortcutEnabled: tab == .sea).padding(.bottom, 12) }
                     }
@@ -2103,9 +2181,7 @@ struct DiveSpec: View {
     private func spec(_ t: Thing) -> some View {
         let up = Sea.isUp(t)
         let canSink = Sea.canSink(t)
-        let positionAction: (() -> Void)? = !up
-            ? { model.update(t.id) { Sea.surface(&$0) } }
-            : (canSink ? { model.update(t.id) { Sea.letSink(&$0) } } : nil)
+        let canMove = !up || canSink
         return GeometryReader { geo in
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
@@ -2155,7 +2231,7 @@ struct DiveSpec: View {
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.85)
                             Spacer(minLength: 4)
-                            if positionAction != nil {
+                            if canMove {
                                 Text(up ? "Sink" : "Float")
                                     .font(Ink.rounded(10.5, .semibold))
                                     .foregroundStyle(up ? Ink.teal : Ink.brass)
@@ -2164,8 +2240,8 @@ struct DiveSpec: View {
                         .padding(.horizontal, 10).padding(.vertical, 8)
                         .background(Ink.card, in: RoundedRectangle(cornerRadius: 8))
                         .overlay(RoundedRectangle(cornerRadius: 8).stroke(Ink.hairline))
-                        if let action = positionAction {
-                            Button(action: action) { strip }
+                        if canMove {
+                            Button { model.setSurfaced(!up, for: t.id) } label: { strip }
                                 .buttonStyle(.plain)
                                 .hint(stateExplanation(t, up: up, canSink: canSink))
                         } else {
@@ -2193,7 +2269,8 @@ struct DiveSpec: View {
                                       width: 248,
                                       allowSink: canSink,
                                       hasDeadline: t.due != nil,
-                                      showFloater: t.kind == .idea)
+                                      showFloater: t.kind == .idea,
+                                      onPlacementEnded: { model.finishBuoyancyEdit(t.id, wasUp: $0) })
                     }
                     deadlineRow(t)
                     Rectangle().fill(Ink.hairline).frame(height: 1)
@@ -2209,7 +2286,11 @@ struct DiveSpec: View {
                             Button { model.requestSettle(t.id) } label: { Label("Settle", systemImage: "bird") }.buttonStyle(BevelButtonStyle(tint: Ink.brass))
                                 .hint("Done! A bird carries it away.")
                         } else {
-                            Button { model.update(t.id) { $0.kind = .task; Sea.surface(&$0) } } label: { Label("Make task", systemImage: "arrow.up") }.buttonStyle(BevelButtonStyle(tint: Ink.teal))
+                            Button {
+                                if model.update(t.id, { $0.kind = .task; Sea.surface(&$0) }) {
+                                    SoundEffects.shared.play(.lift)
+                                }
+                            } label: { Label("Make task", systemImage: "arrow.up") }.buttonStyle(BevelButtonStyle(tint: Ink.teal))
                                 .hint("Turn this idea into a task.")
                         }
                         Button { model.requestDrift(t.id) } label: { Text("Let drift") }.buttonStyle(BevelButtonStyle(tint: Ink.ivory.opacity(0.88)))
@@ -2565,6 +2646,7 @@ struct SettingsPane: View {
     @ObservedObject var model: SeaModel
     @ObservedObject var updates: SubmarineUpdates
     @ObservedObject private var tips = Tips.shared
+    @ObservedObject private var soundEffects = SoundEffects.shared
     @State private var launchAtLogin = LaunchAtLogin.isEnabled
     @AppStorage(SeaScene.popupReachKey) private var popupReach: Double = 3
     var body: some View {
@@ -2574,6 +2656,7 @@ struct SettingsPane: View {
                     Toggle("Open Submarine when you sign in", isOn: $launchAtLogin)
                         .onChange(of: launchAtLogin) { try? LaunchAtLogin.setEnabled(launchAtLogin) }
                         .disabled(!LaunchAtLogin.isSupported)
+                    Toggle("Sound effects", isOn: $soundEffects.enabled)
                     Rectangle().fill(Ink.hairline).frame(height: 1)
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {

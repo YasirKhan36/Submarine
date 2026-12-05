@@ -40,6 +40,17 @@ extension Store {
         }
     }
 
+    /// The same write for use as a `transact` `beforeWrite`, which already holds the sea lock. A description left
+    /// behind by a failed sea write names no thing and is pruned by the next `readDescriptions`.
+    func descriptionWrite(_ text: String, for id: UUID) -> () throws -> Void {
+        {
+            var saved = try loadDescriptions()
+            let clean = Self.cleanDescription(text)
+            if clean.isEmpty { saved[id] = nil } else { saved[id] = clean }
+            try saveDescriptions(saved)
+        }
+    }
+
     private func loadDescriptions() throws -> [UUID: String] {
         guard FileManager.default.fileExists(atPath: descriptionsURL.path) else { return [:] }
         let raw = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: descriptionsURL))

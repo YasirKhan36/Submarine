@@ -1,6 +1,6 @@
 # Development
 
-Requires Swift 6 from Xcode 16 or the Command Line Tools. There is no Xcode project: `macos/build.sh` compiles the app with `swiftc` and generates the app icon.
+Requires Swift 6 from Xcode 16 or the Command Line Tools. There is no Xcode project: `macos/build.sh` compiles the Swift sources with `swiftc` and generates the app icon and bundles the sound effects.
 
 | File | What's in it |
 |---|---|
@@ -13,6 +13,7 @@ Requires Swift 6 from Xcode 16 or the Command Line Tools. There is no Xcode proj
 | `macos/SubmarineUpdates.swift` | AppKit-owned Sparkle controller and update settings. |
 | `macos/SubmarineBridge.swift` | `submarine --mcp` (the MCP server agents use), the launcher, and the Claude / Codex / Claude Code connection writers. Foundation only. |
 | `macos/SubmarineServices.swift` | Opt-in notifications and the one-way Calendar mirror (EventKit). |
+| `macos/SubmarineSoundEffects.swift` | The shared sound effects preference and playback of the cues in `macos/Sounds/`. |
 | `macos/SeaScene.swift` | The SpriteKit sea used in both the popup and the window: layout, water physics, the dive camera, floating tip bottle, input. |
 | `macos/SeaNodes.swift` | What lives in the sea: buoys and blooms (`ThingNode`), the submarine, the bird. |
 | `macos/SeaArt.swift` | How it looks: the time-of-day sky palette and every procedural texture (`Art`). |

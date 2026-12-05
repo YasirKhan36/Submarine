@@ -93,8 +93,8 @@ final class MCPServer {
             t.pinned = (a["surface_now"] as? Bool) ?? (t.kind == .task && t.due == nil && a["buoyancy"] == nil)
             if let notes = a["notes"] as? String { t.notes = notes }
             t.source = client
-            try store.transact { $0.add(t) }
-            if let d = a["description"] as? String, !d.isEmpty { try store.setDescription(d, for: t.id) }
+            let d = Store.cleanDescription(a["description"] as? String ?? "")
+            try store.transact(beforeWrite: d.isEmpty ? {} : store.descriptionWrite(d, for: t.id)) { $0.add(t) }
             return "Dropped in \(t.kind.label.lowercased()) \"\(t.title)\" (id \(short(t))): \(Say.whereIs(t))."
         case "sea":
             let things = try store.load().sorted { Sea.fathom($0) < Sea.fathom($1) }

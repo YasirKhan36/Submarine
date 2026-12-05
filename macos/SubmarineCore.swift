@@ -647,18 +647,20 @@ struct Store {
 
     /// Read, change, write, all under a lock, so the app, the command line, and agents never overwrite each other.
     @discardableResult
-    func transact<T>(_ body: (inout SeaFile) throws -> T) throws -> (result: T, file: SeaFile) {
-        let out = try transactStamped(body)
+    func transact<T>(beforeWrite: () throws -> Void = {}, _ body: (inout SeaFile) throws -> T) throws -> (result: T, file: SeaFile) {
+        let out = try transactStamped(beforeWrite: beforeWrite, body)
         return (out.result, out.file)
     }
 
     /// Same as `transact`, also returning the post-write file stamp captured while still holding the lock.
+    /// `beforeWrite` runs under the same lock just before the sea file is written; if it throws, nothing is written.
     @discardableResult
-    func transactStamped<T>(_ body: (inout SeaFile) throws -> T) throws -> (result: T, file: SeaFile, stamp: FileStamp?) {
+    func transactStamped<T>(beforeWrite: () throws -> Void = {}, _ body: (inout SeaFile) throws -> T) throws -> (result: T, file: SeaFile, stamp: FileStamp?) {
         try withSeaLock {
             var file = try loadFile()
             let result = try body(&file)
             file.purge()
+            try beforeWrite()
             try Self.encoder().encode(file).write(to: url, options: .atomic)
             return (result, file, FileStamp.of(url))
         }
@@ -721,10 +723,9 @@ enum CommandLineTool {
                 let plainTask = thing.kind == .task && thing.due == nil && value("--buoyancy") == nil && value("--lift") == nil
                 thing.pinned = capture.pinned || args.contains("--surface") || plainTask
                 thing.source = "Command line"
-                try store.transact { $0.add(thing) }
-                // Both given: keep both rather than drop either.
-                let description = [capture.description, value("--description") ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
-                if !description.isEmpty { try store.setDescription(description, for: thing.id) }
+                // Both given: keep both rather than drop either. Written with the task, so a failure saves neither.
+                let description = Store.cleanDescription([capture.description, value("--description") ?? ""].filter { !$0.isEmpty }.joined(separator: " · "))
+                try store.transact(beforeWrite: description.isEmpty ? {} : store.descriptionWrite(description, for: thing.id)) { $0.add(thing) }
                 output("\(thing.kind.label): \(thing.title) — \(Say.whereIs(thing))")
             case "--list":
                 let sorted = try store.load().sorted { Sea.fathom($0) < Sea.fathom($1) }
