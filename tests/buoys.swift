@@ -6,11 +6,35 @@ import SpriteKit
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("submarine-buoys-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         try storage(root.appendingPathComponent("storage"))
+        try failedDescriptionRetry(root.appendingPathComponent("retry"))
         try scene(root.appendingPathComponent("scene"))
         try headlamp(root.appendingPathComponent("headlamp-popup"), mode: .popup)
         try headlamp(root.appendingPathComponent("headlamp-chart"), mode: .chart)
         reach()
         try rulerDrag(root.appendingPathComponent("ruler"))
+    }
+
+    @MainActor static func failedDescriptionRetry(_ root: URL) throws {
+        let store = Store(url: root.appendingPathComponent("sea.json"))
+        let item = task("Before")
+        try store.transact { $0.add(item) }
+        let model = SeaModel(store: store)
+        try FileManager.default.createDirectory(at: store.descriptionsURL, withIntermediateDirectories: true)
+        model.setDescriptionDebounced(item.id, "Unsaved description")
+        model.updateDebounced(item.id) { $0.title = "After" }
+        precondition(!model.flushPendingWrites())
+        precondition(model.problem != nil && model.description(item.id) == "Unsaved description")
+        let savedFile = try store.loadFile()
+        precondition(savedFile.things.first?.title == "After")
+        // An unrelated successful transaction must neither erase the draft nor hide the failure.
+        precondition(model.update(item.id) { $0.notes = "Other edit" })
+        model.reload()
+        precondition(model.problem != nil && model.description(item.id) == "Unsaved description")
+        try FileManager.default.removeItem(at: store.descriptionsURL)
+        precondition(model.flushPendingWrites())
+        let savedDescriptions = try store.readDescriptions()
+        precondition(savedDescriptions[item.id] == "Unsaved description")
+        print("PASS: failed description autosave survives unrelated writes and succeeds on retry")
     }
 
     /// Dragging the knob up fits more days into the glance, saves it, never selects or moves a buoy; letting go near a

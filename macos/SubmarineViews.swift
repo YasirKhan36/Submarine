@@ -57,6 +57,7 @@ import SwiftUI
     /// One-line descriptions, by id (see Descriptions.swift for why they live beside the sea file).
     @Published private(set) var descriptions: [UUID: String] = [:]
     private var pendingDescriptions: [UUID: String] = [:]
+    private var descriptionWriteFailed = false
     private var lastDescriptionsStamp: FileStamp?
     @Published var selectedID: UUID? {
         didSet {
@@ -64,10 +65,18 @@ import SwiftUI
             if selectedID != nil && captureOpen { captureOpen = false }
         }
     }
+    struct CaptureState {
+        var text: String; var detail: String; var kind: Kind; var buoyancy: Double
+        var keepUp: Bool; var touched: Bool; var due: Date?; var earlyDays: Int?
+        var dateText: String; var dateBad: Bool; var draftID: UUID; var draftStamp: Date
+    }
+    var captureState: CaptureState?
+    @Published var captureOwner: SeaScene.Mode = .popup
     @Published var captureOpen = false {
         didSet {
             if !captureOpen {
                 draft = nil
+                captureState = nil
                 if captureCalendarOpen { captureCalendarOpen = false }
             }
         }
@@ -106,6 +115,8 @@ import SwiftUI
     private var reloadSoon: DispatchWorkItem?
     private var writeSoon: DispatchWorkItem?
     private var pendingPatches: [UUID: PendingPatch] = [:]
+    private var faderEditID: UUID?
+    private var faderCue: SoundEffects.Cue?
     private var lastFileStamp: FileStamp?
     private var lastStacksStamp: FileStamp?
     private var hasLoadedOnce = false
@@ -146,7 +157,7 @@ import SwiftUI
             let changed = file.things != things || file.gone != gone
             if file.things != things { things = file.things }
             if file.gone != gone { gone = file.gone }
-            problem = nil; readOnly = false
+            if !descriptionWriteFailed { problem = nil }; readOnly = false
             refreshBuoyStacks()
             refreshDescriptions()
             if firstLoad || changed { onSeaChanged() }
@@ -194,19 +205,27 @@ import SwiftUI
         pendingPatches.removeAll()
         do {
             let known = Set(things.map(\.id))
+            var committedCue: SoundEffects.Cue?
             let out = try store.transactStamped(beforeWrite: beforeWrite) { file in
                 for (id, patch) in patches {
-                    file.update(id) { patch.apply(to: &$0) }
+                    file.update(id) { thing in
+                        let before = Sea.isUp(thing)
+                        patch.apply(to: &thing)
+                        let after = Sea.isUp(thing)
+                        if id == faderEditID && before != after { committedCue = after ? .lift : .sink }
+                    }
                 }
                 body(&file)
             }
+            if let committedCue { faderCue = committedCue }
             lastFileStamp = out.stamp
             if hasLoadedOnce {
                 for t in out.file.things where !known.contains(t.id) && arrivals[t.id] == nil {
                     arrivals[t.id] = Arrival(external: true)
                 }
             }
-            things = out.file.things; gone = out.file.gone; problem = nil
+            things = out.file.things; gone = out.file.gone
+            if !descriptionWriteFailed { problem = nil }
             refreshBuoyStacks()
             if notify { onSeaChanged() }
             return true
@@ -217,12 +236,13 @@ import SwiftUI
         }
     }
 
-    func flushPendingWrites() {
+    @discardableResult func flushPendingWrites() -> Bool {
         writeSoon?.cancel()
         writeSoon = nil
         flushDescriptions()
-        guard !pendingPatches.isEmpty else { return }
-        apply { _ in }
+        if !pendingPatches.isEmpty { apply { _ in } }
+        if descriptionWriteFailed { problem = "Couldn't save the description. Check \(store.descriptionsURL.path)." }
+        return pendingDescriptions.isEmpty && pendingPatches.isEmpty
     }
 
     func description(_ id: UUID) -> String { descriptions[id] ?? "" }
@@ -245,8 +265,11 @@ import SwiftUI
         pendingDescriptions.removeAll()
         do {
             for (id, text) in pending { try store.setDescription(text, for: id) }
+            if descriptionWriteFailed { problem = nil }
+            descriptionWriteFailed = false
             refreshDescriptions()
         } catch {
+            descriptionWriteFailed = true
             pendingDescriptions.merge(pending) { _, new in new }
             problem = "Couldn't save the description. Check \(store.descriptionsURL.path)."
         }
@@ -265,7 +288,7 @@ import SwiftUI
         }
     }
 
-    func openCapture() { selectedID = nil; captureOpen = true }
+    func openCapture(_ mode: SeaScene.Mode = .popup) { selectedID = nil; captureOwner = mode; captureOpen = true }
 
     // SwiftUI, the popup panel, and the SpriteKit view can each receive Escape.
     @discardableResult func escapeCapture() -> Bool {
@@ -351,10 +374,15 @@ import SwiftUI
     }
 
     func finishBuoyancyEdit(_ id: UUID, wasUp: Bool) {
-        flushPendingWrites()
-        guard problem == nil, let thing = things.first(where: { $0.id == id }) else { return }
-        let up = Sea.isUp(thing)
-        if up != wasUp { SoundEffects.shared.play(up ? .lift : .sink) }
+        let saved = flushPendingWrites()
+        if saved, faderEditID == id, let cue = faderCue { SoundEffects.shared.play(cue) }
+        faderEditID = nil
+        faderCue = nil
+    }
+
+    func updateFader(_ id: UUID, _ change: (inout Thing) -> Void) {
+        if faderEditID != id { faderEditID = id; faderCue = nil }
+        updateDebounced(id, change)
     }
 
     /// Update in-memory state immediately for typing/fader dragging, debouncing the disk write.
@@ -1021,11 +1049,9 @@ struct CapturePanel: View {
     @State private var dateBad = false
     @FocusState private var focused: Bool
     @FocusState private var dateFocused: Bool
-    /// The one-line description, typed on the line under the title (or reached by typing "Title: " in the title).
+    /// The one-line description, typed on the line under the title.
     @State private var detail = ""
     @FocusState private var detailFocused: Bool
-    /// The description line was reached by typing a separator in the title; backing out restores it.
-    @State private var carried = false
     /// Parsed once per edit, not on every property read (parsing builds dates).
     @State private var parsed = Capture.parse("")
     /// One identity for the draft while it's being typed, so it only counts as changed when something real changes.
@@ -1036,7 +1062,7 @@ struct CapturePanel: View {
         nonmutating set { model.captureCalendarOpen = newValue }
     }
     private var effectiveKind: Kind { parsed.kind ?? kind }
-    private var effectiveDue: Date? { parsed.due ?? due }
+    private var effectiveDue: Date? { dateBad ? nil : (parsed.due ?? due) }
     private var effectivePinned: Bool { keepUp || parsed.pinned }
     private var thing: Thing {
         var t = Thing(title: parsed.title.isEmpty ? "…" : parsed.title)
@@ -1046,7 +1072,7 @@ struct CapturePanel: View {
         return t
     }
     private var up: Bool { Sea.isUp(thing) }
-    private var canDrop: Bool { !parsed.title.trimmingCharacters(in: .whitespaces).isEmpty }
+    private var canDrop: Bool { !dateBad && !parsed.title.trimmingCharacters(in: .whitespaces).isEmpty }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -1078,7 +1104,6 @@ struct CapturePanel: View {
                             .focused($focused)
                             .frame(height: 24)
                             .onSubmit(drop)
-                            .onKeyPress(.tab) { setKind(effectiveKind == .task ? .idea : .task); return .handled }
                             .onKeyPress(.escape, action: handleEscapeKey)
                             .onKeyPress(.upArrow) { step(up: true); return .handled }
                             .onKeyPress(.downArrow) { step(up: false); return .handled }
@@ -1097,13 +1122,7 @@ struct CapturePanel: View {
                             .frame(height: 20)
                             .onSubmit(drop)
                             .onKeyPress(.escape, action: handleEscapeKey)
-                            // Backspace on an empty description goes back up to the title.
-                            .onKeyPress(.delete) {
-                                guard detail.isEmpty else { return .ignored }
-                                if carried { text += ":"; carried = false }
-                                focused = true
-                                return .handled
-                            }
+
                     }
                 }
             }
@@ -1121,6 +1140,9 @@ struct CapturePanel: View {
                     .padding(.leading, 6)
             }
             .padding(.top, 12)
+            if let problem = model.problem {
+                Text(problem).font(Ink.rounded(10, .regular)).foregroundStyle(Ink.coral).padding(.top, 6)
+            }
         }
         .padding(Self.panelPadding)
         .frame(width: Self.width)
@@ -1154,6 +1176,15 @@ struct CapturePanel: View {
         }
         .shadow(color: .black.opacity(0.50), radius: 16, y: 8)
         .onAppear {
+            if let state = model.captureState {
+                text = state.text; detail = state.detail; kind = state.kind; buoyancy = state.buoyancy
+                keepUp = state.keepUp; touched = state.touched; due = state.due; earlyDays = state.earlyDays
+                dateText = state.dateText; dateBad = state.dateBad; draftID = state.draftID; draftStamp = state.draftStamp
+                parsed = Capture.parse(text)
+                focused = true
+                publish()
+                return
+            }
             if let held = model.heldCaptureText { text = held; parsed = Capture.parse(held) }
             let d = UserDefaults.standard
             let dueDays = d.integer(forKey: "HoldCaptureDueDays")
@@ -1174,24 +1205,12 @@ struct CapturePanel: View {
             draftStamp = .now
             publish()
         }
-        .onChange(of: text) {
-            // "Dentist: " or a pasted "Dentist: bring the card" moves the rest down to the description line, so the
-            // shorthand teaches the field instead of hiding it.
-            if detail.isEmpty {
-                let typed = Capture.splitTitle(text + "x")
-                if typed.description == "x", !typed.title.isEmpty, typed.title != text + "x" {
-                    text = typed.title; carried = true; detailFocused = true
-                    return
-                }
-                let pasted = Capture.splitTitle(text)
-                if !pasted.description.isEmpty {
-                    text = pasted.title; detail = pasted.description; carried = true; detailFocused = true
-                    return
-                }
-            }
-            parsed = Capture.parse(text)
-        }
-        .onChange(of: detail) { if detail.count > Store.descriptionLimit { detail = String(detail.prefix(Store.descriptionLimit)) } }
+        .onChange(of: text) { parsed = Capture.parse(text) }
+        .onChange(of: detail) { if detail.count > Store.descriptionLimit { detail = String(detail.prefix(Store.descriptionLimit)) }; publish() }
+        .onChange(of: text) { publish() }
+        .onChange(of: dateText) { publish() }
+        .onChange(of: dateBad) { publish() }
+        .onChange(of: touched) { publish() }
         .onChange(of: thing) { publish() }
         .onChange(of: thing.kind) { applyDefaults() }
         .onChange(of: thing.due != nil) { applyDefaults() }
@@ -1367,13 +1386,15 @@ struct CapturePanel: View {
 
     private func editDateText(_ value: String) {
         dateText = value
-        dateBad = false
         let trimmed = value.trimmingCharacters(in: .whitespaces)
+        dateBad = !trimmed.isEmpty && Capture.date(from: trimmed) == nil
         if trimmed.isEmpty {
             setDue(nil)
         } else if let date = Capture.date(from: trimmed) {
             setDue(date)
             calendarMonth = max(.now, date)
+        } else {
+            setDue(nil)
         }
     }
 
@@ -1386,7 +1407,13 @@ struct CapturePanel: View {
         }.buttonStyle(.plain)
     }
 
-    private func publish() { model.draft = canDrop ? thing : nil }
+    private func publish() {
+        guard model.captureOpen && model.captureOwner == mode else { return }
+        model.captureState = .init(text: text, detail: detail, kind: kind, buoyancy: buoyancy,
+                                   keepUp: keepUp, touched: touched, due: due, earlyDays: earlyDays,
+                                   dateText: dateText, dateBad: dateBad, draftID: draftID, draftStamp: draftStamp)
+        model.draft = canDrop ? thing : nil
+    }
 
     /// Until the person touches the fader: a plain task floats now, a creature drifts down to the Still Deep
     /// (unless it has a date), and a dated task sinks until its lead time before the deadline.
@@ -1420,7 +1447,7 @@ struct CapturePanel: View {
         SoundEffects.shared.play(.drop)
         draftID = UUID()
         model.draft = nil
-        text = ""; detail = ""; carried = false; parsed = Capture.parse(""); due = nil; dateText = ""; dateBad = false; earlyDays = nil; showCalendar = false; touched = false; applyDefaults()
+        text = ""; detail = ""; parsed = Capture.parse(""); due = nil; dateText = ""; dateBad = false; earlyDays = nil; showCalendar = false; touched = false; applyDefaults()
         withAnimation(.spring(response: 0.3)) { model.captureOpen = false }
     }
 
@@ -1563,7 +1590,7 @@ struct HatchAnchored: View {
             let x = min(max(hatch.x, halfW + margin), max(halfW + margin, geo.size.width - halfW - margin))
             let maxBottom = max(topMargin + panelHeight, geo.size.height - margin)
             let bottomY = min(max(hatch.y - 6, topMargin + panelHeight), maxBottom)
-            if model.captureOpen {
+            if model.captureOpen && model.captureOwner == mode {
                 Color.clear
                     .frame(width: panelW, height: bottomY)
                     .allowsHitTesting(false)
@@ -1905,7 +1932,7 @@ struct DiveSpec: View {
             .background(Ink.card, in: RoundedRectangle(cornerRadius: 9))
             .overlay(RoundedRectangle(cornerRadius: 9).stroke(Ink.hairline))
 
-            Button { model.openCapture() } label: {
+            Button { model.openCapture(.chart) } label: {
                 Label("Drop something in", systemImage: "plus")
                     .frame(maxWidth: .infinity)
             }
@@ -2172,9 +2199,9 @@ struct DiveSpec: View {
                         .contentShape(Rectangle())
                         .hint("How much it matters. More buoyant things come back sooner.")
                         BuoyancyFader(buoyancy: Binding(get: { model.things.first { $0.id == t.id }?.buoyancy ?? t.buoyancy },
-                                                        set: { v in model.updateDebounced(t.id) { $0.buoyancy = v; if $0.due == nil && !$0.pinned { $0.sunkAt = .now } } }),
+                                                        set: { v in model.updateFader(t.id) { $0.buoyancy = v; if $0.due == nil && !$0.pinned { $0.sunkAt = .now } } }),
                                       surfaced: Binding(get: { Sea.isUp(model.things.first { $0.id == t.id } ?? t) },
-                                                        set: { v in model.updateDebounced(t.id) { v ? Sea.surface(&$0) : Sea.letSink(&$0) } }),
+                                                        set: { v in model.updateFader(t.id) { v ? Sea.surface(&$0) : Sea.letSink(&$0) } }),
                                       width: 248,
                                       allowSink: canSink,
                                       hasDeadline: t.due != nil,
@@ -2516,7 +2543,7 @@ struct TideTable: View {
                         VStack(alignment: .leading, spacing: 6) {
                             Text(zone.rawValue).font(Ink.rounded(12, .semibold)).foregroundStyle(Ink.dim)
                             ForEach(sorted) { t in
-                                Button { model.selectedID = t.id; showInSea() } label: {
+                                Button { model.openInWindow(t.id) } label: {
                                     HStack(spacing: 10) {
                                         Emblem(thing: t).frame(width: 22, height: 22)
                                         VStack(alignment: .leading, spacing: 1) {
@@ -2539,7 +2566,7 @@ struct TideTable: View {
                 if model.things.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("The sea is empty.").foregroundStyle(Ink.dim)
-                        Button { showInSea(); model.openCapture() } label: { Label("Add something", systemImage: "plus") }
+                        Button { showInSea(); model.openCapture(.chart) } label: { Label("Add something", systemImage: "plus") }
                             .buttonStyle(BevelButtonStyle(tint: Ink.brass))
                     }
                 }

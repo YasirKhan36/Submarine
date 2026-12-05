@@ -446,11 +446,19 @@ struct Capture: Equatable {
         if hasTilde { words.removeFirst() }
         let hasBang = words.last == "!"
         if hasBang { words.removeLast() }
-        guard let match = dueMarker(in: words, now: now, calendar: calendar) else { return text }
-        words.removeSubrange(match.index...)
-        if hasTilde { words.insert("~", at: 0) }
-        if hasBang { words.append("!") }
-        return words.joined(separator: " ")
+        let split = splitTitle(words.joined(separator: " "))
+        var head = split.title.split(separator: " ").map(String.init)
+        var tail = split.description.split(separator: " ").map(String.init)
+        if let match = dueMarker(in: head, now: now, calendar: calendar) {
+            head.removeSubrange(match.index...)
+        } else if let match = dueMarker(in: tail, now: now, calendar: calendar) {
+            tail.removeSubrange(match.index...)
+        } else { return text }
+        if hasTilde { head.insert("~", at: 0) }
+        var result = head.joined(separator: " ")
+        if !tail.isEmpty { result += ": " + tail.joined(separator: " ") }
+        if hasBang { result += " !" }
+        return result
     }
 
     static func date(from phrase: String, now: Date = .now, calendar: Calendar = .current) -> Date? {

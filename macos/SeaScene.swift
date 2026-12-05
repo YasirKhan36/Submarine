@@ -219,6 +219,7 @@ final class SeaView: SKView {
     private var lastSonarSeq: Int = 0
     private var cachedSonarQuery: String = ""
     private var cachedSonarThings: [Thing] = []
+    private var cachedSonarDescriptions: [UUID: String] = [:]
     private var cachedSonarMatches: Set<UUID> = []
     private var lastLayoutPreviewDays: Double = 0
     private var lastLayoutDraftKey: DraftSlotKey?
@@ -1462,7 +1463,7 @@ final class SeaView: SKView {
         lastClick = nil
         if isPointOnSubHull(worldPointer) {
             if mode == .chart { syncHatchNow() }
-            model.openCapture(); return
+            model.openCapture(mode); return
         }
         skyBrush(worldPointer, poke: true)
         if model.captureOpen { model.captureOpen = false }
@@ -1892,7 +1893,7 @@ final class SeaView: SKView {
         }
         if mods.isEmpty && event.charactersIgnoringModifiers?.lowercased() == "n" {
             if mode == .chart { syncHatchNow() }
-            model.openCapture()
+            model.openCapture(mode)
         } else {
             super.keyDown(with: event)
         }
@@ -2345,7 +2346,8 @@ final class SeaView: SKView {
         // Cache Sonar Find match set whenever query or items change (O(1) set lookup per frame)
         let sonarQuery = mode == .chart ? model.sonarQuery.trimmingCharacters(in: .whitespaces) : ""
         let sonarQueryChanged = sonarQuery != cachedSonarQuery
-        if sonarQueryChanged || things != cachedSonarThings {
+        if sonarQueryChanged || things != cachedSonarThings || model.descriptions != cachedSonarDescriptions {
+            cachedSonarDescriptions = model.descriptions
             cachedSonarQuery = sonarQuery
             cachedSonarThings = things
             if sonarQuery.isEmpty {

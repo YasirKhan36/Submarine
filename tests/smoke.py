@@ -30,6 +30,34 @@ def main(executable, home):
     assert result.returncode == 0 and "The sea is empty." in result.stdout, result.stdout
     print("PASS: an empty sea lists cleanly")
 
+    # A failed sidecar write must not commit the sea; retry creates one item.
+    failure_home = home / "failed-capture"
+    failure_home.mkdir()
+    (failure_home / "descriptions.json").mkdir()
+    result = run(executable, failure_home, "--add", "X: y")
+    assert result.returncode != 0, result.stdout + result.stderr
+    empty = run(executable, failure_home, "--list")
+    assert empty.returncode == 0 and "The sea is empty." in empty.stdout, empty.stdout + empty.stderr
+    check = run(executable, failure_home, "--check")
+    assert check.returncode == 0 and "0" in check.stdout, check.stdout + check.stderr
+    (failure_home / "descriptions.json").rmdir()
+    assert run(executable, failure_home, "--add", "X: y").returncode == 0
+    retry = listing(executable, failure_home)
+    assert len(retry) == 1 and retry["X"]["description"] == "y", retry
+    print("PASS: failed description write leaves no task; retry saves exactly one")
+
+    parse_home = home / "capture-parse"
+    parse_home.mkdir()
+    for value in ("Call the bank: ask about the fee due fri", "Dentist due fri: bring insurance card", "Re: budget numbers for Q3", "Pick up Anne - Marie from school"):
+        result = run(executable, parse_home, "--add", value)
+        assert result.returncode == 0, result.stdout + result.stderr
+    parsed = listing(executable, parse_home)
+    assert parsed["Call the bank"]["description"] == "ask about the fee" and parsed["Call the bank"].get("due"), parsed
+    assert parsed["Dentist"]["description"] == "bring insurance card" and parsed["Dentist"].get("due"), parsed
+    assert "Re: budget numbers for Q3" in parsed and not parsed["Re: budget numbers for Q3"].get("due"), parsed
+    assert "Pick up Anne - Marie from school" in parsed and not parsed["Pick up Anne - Marie from school"].get("due"), parsed
+    print("PASS: capture title, description and date parsing preserves all four examples")
+
     assert run(executable, home, "--add", "Call mum", "--surface").returncode == 0
     assert run(executable, home, "--add", "Rent due tomorrow").returncode == 0
     assert run(executable, home, "--add", "Tax return in 6w", "--early", "7").returncode == 0

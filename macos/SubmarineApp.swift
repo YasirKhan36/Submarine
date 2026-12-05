@@ -190,6 +190,16 @@ final class PopupPanel: NSPanel {
         showWindow(); return false
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !model.flushPendingWrites() else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = "Some changes couldn’t be saved."
+        alert.informativeText = model.problem ?? "Try again before quitting."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Quit Anyway")
+        return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         model.flushPendingWrites()
         removeOutsideClickMonitor()
@@ -376,7 +386,7 @@ final class PopupPanel: NSPanel {
         }
         if window?.isVisible != true { showWindow() }
         model.showSeaTab()
-        model.openCapture()
+        model.openCapture(.chart)
     }
 
     func windowWillClose(_ notification: Notification) {
