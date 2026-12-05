@@ -668,11 +668,11 @@ final class SeaView: SKView {
                 return thing.id == activeDraft?.id ? max(naturalWidth, mode == .popup ? 72 : 96) : naturalWidth
             }.max() ?? 24
         }
-        let slots = BuoyLayout.row(wants: wants, left: leftBound, width: usableWidth, cap: mode == .popup ? 130 : 175, gap: 8)
+        let slots = BuoyLayout.row(wants: wants, left: leftBound, width: usableWidth, cap: mode == .popup ? 130 : 175, gap: 6)
         let font = Art.font(size: ThingNode.labelFontSize(scale: scaleK))
         var labelDepth: CGFloat = 0
         for (group, slot) in zip(groups, slots) {
-            let titleWidth = floor(slot.width - 6)
+            let titleWidth = floor(slot.width - 2)
             let base = group[group.count - 1]
             var depth = BuoyLayout.titleTop(radius: radius(base, k: result.k, up: true))
             for thing in group {

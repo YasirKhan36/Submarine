@@ -188,6 +188,9 @@ import SpriteKit
         let font = Art.font(size: ThingNode.labelFontSize(scale: 1))
         let wrapped = BuoyTitle("Read a tide map", width: 50, font: font)
         precondition(wrapped.lines == ["Read a", "tide map"])
+        let denseSlot = BuoyLayout.row(wants: Array(repeating: 120, count: 6), left: 8, width: 334, cap: 130, gap: 6)[0]
+        let wholeWords = BuoyTitle("Collect reference photographs", width: floor(denseSlot.width - 2), font: font)
+        precondition(wholeWords.lines[0] == "Collect" && wholeWords.lines[1] == "reference")
         let clipped = BuoyTitle("Arrange a replacement for the kitchen cabinet hinge with the supplier", width: 50, font: font)
         precondition(clipped.lines.count == 3 && clipped.lines.last!.hasSuffix("…"))
         precondition(!clipped.lines.dropLast().contains { $0.contains("…") })
