@@ -1005,15 +1005,15 @@ import SpriteKit
                 patrolHalfWidth: CGFloat, minX: CGFloat, maxX: CGFloat,
                 swellOffset: CGFloat, swellSlope: CGFloat,
                 depthFraction: CGFloat = 0,
-                aimPoint: CGPoint? = nil,
+                aimPoint: CGPoint? = nil, followsBuoy: Bool = false,
                 dragFathom: Double? = nil) {
         if wake.targetNode == nil, let world = parent { wake.targetNode = world }
 
         // Horizontal patrol (or gentle dock when capture box is open)
         let hasBounds = maxX >= minX
         let clampedHome = hasBounds ? min(max(homeX, minX), maxX) : homeX
-        // Deep down it follows the pointer it's looking at, so it always moves the way it faces (never reverses away).
-        let aimX: CGFloat? = (!docked && depthFraction > 0.12) ? aimPoint?.x : nil
+        // Deep down it moves the way it is looking.
+        let aimX: CGFloat? = (!docked && (followsBuoy || depthFraction > 0.12)) ? aimPoint?.x : nil
         let targetX: CGFloat
         if docked { targetX = clampedHome }
         else if let aimX { targetX = clampedHome + max(-patrolHalfWidth, min(patrolHalfWidth, aimX - clampedHome)) }
@@ -1068,9 +1068,13 @@ import SpriteKit
         let wantLidZ: CGFloat = (docked || openness > 0.05) ? 0.95 : 0.15
         if hatchLid.zPosition != wantLidZ { hatchLid.zPosition = wantLidZ }
 
-        // Volumetric tungsten headlamp: sweeps softly toward cursor in deep water and widens & brightens with depth
+        // A selected buoy is aimed at from the actual lens in the pitching hull,
+        // including when it bobs above the submarine or the camera scrolls.
         var desiredBeamAngle: CGFloat = 0
-        if let aim = aimPoint, !docked {
+        if let aim = aimPoint, !docked, followsBuoy, let world = parent {
+            let target = body.convert(CGPoint(x: aim.x, y: -aim.y), from: world)
+            desiredBeamAngle = atan2(target.y - beam.position.y, target.x - beam.position.x)
+        } else if let aim = aimPoint, !docked {
             let dxWorld = (aim.x - x) * facingSign
             let dyUp = -(aim.y - y) // SpriteKit y is UP
             if dxWorld > 12 {
@@ -1079,7 +1083,8 @@ import SpriteKit
         } else {
             desiredBeamAngle = CGFloat(sin(clock * 0.42)) * (0.06 + depthFraction * 0.14)
         }
-        beamAngle += (desiredBeamAngle - beamAngle) * min(1, CGFloat(dt) * 7.5)
+        let delta = desiredBeamAngle - beamAngle
+        beamAngle += atan2(sin(delta), cos(delta)) * min(1, CGFloat(dt) * 7.5)
         beam.zRotation = beamAngle
         let deepLight = min(1, max(0, depthFraction))
         let beamScaleW: CGFloat = 1.0 + deepLight * 0.72

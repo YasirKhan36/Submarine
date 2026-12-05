@@ -65,6 +65,8 @@ Settled and drifted things are removed from the sea file. Undo is available for 
 ## The two windows
 
 - **The menu bar popup** is for getting things done. It shows the sky (where finishing happens), the surface, and the shallows, where the submarine patrols. The deep is out of sight until you scroll under. The surface pushes back first, and trackpad momentum can't throw you back up through it.
+While diving in either view, select a task to keep the headlamp trained on its buoy. Select another buoy to move the beam. Clear the selection or return to the surface to aim with the pointer again.
+
 - **The full window** is for seeing and organizing everything:
   - **Sea:** the whole depth at once, with a ruler on the right edge, plus its own submarine.
   - **Dive Spec:** the panel for whatever is selected. It shows what you told Submarine, Buoyancy, the deadline, and notes.

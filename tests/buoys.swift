@@ -7,6 +7,8 @@ import SpriteKit
         defer { try? FileManager.default.removeItem(at: root) }
         try storage(root.appendingPathComponent("storage"))
         try scene(root.appendingPathComponent("scene"))
+        try headlamp(root.appendingPathComponent("headlamp-popup"), mode: .popup)
+        try headlamp(root.appendingPathComponent("headlamp-chart"), mode: .chart)
     }
 
     static func task(_ title: String, due: Date? = nil, pinned: Bool = true) -> Thing {
@@ -178,6 +180,11 @@ import SpriteKit
             precondition(!titleRects.dropFirst(index + 1).contains(where: { rect.intersects($0) }))
         }
         precondition(model.buoyStacks.count == 4 && model.things.count == 11)
+        if let imagePath = ProcessInfo.processInfo.environment["SUBMARINE_BUOY_TEST_CAPTURE"],
+           let image = view.texture(from: ocean)?.cgImage() {
+            let bitmap = NSBitmapImageRep(cgImage: image)
+            try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: imagePath))
+        }
         let font = Art.font(size: ThingNode.labelFontSize(scale: 1))
         let wrapped = BuoyTitle("Read a tide map", width: 50, font: font)
         precondition(wrapped.lines == ["Read a", "tide map"])
@@ -240,4 +247,88 @@ import SpriteKit
         precondition(model.things.count == 11 && model.gone.isEmpty)
         print("PASS: quick/sliding drags leave singles, hold creates a pair, top peels, bottom moves both, conflicting settle cancels, group Undo, ordinary tow and settle/Undo")
     }
+
+    @MainActor static func headlamp(_ root: URL, mode: SeaScene.Mode) throws {
+        let store = Store(url: root.appendingPathComponent("sea.json"))
+        var first = task("Check the weather station", due: Date() + 86_400 * 12, pinned: false)
+        var second = task("Locate the replacement sensor", due: Date() + 86_400 * 28, pinned: false)
+        var creature = task("An underwater idea", due: Date() + 86_400 * 19, pinned: false)
+        first.earlyDays = 0; second.earlyDays = 0; creature.earlyDays = 0; creature.kind = .idea
+        try store.transact { $0.add(first); $0.add(second); $0.add(creature) }
+        let model = SeaModel(store: store)
+        let size = CGSize(width: 360, height: 420)
+        let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -5000, y: -5000), size: size),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.alphaValue = 0
+        let view = SeaView(frame: CGRect(origin: .zero, size: size))
+        window.contentView = view; window.orderFront(nil)
+        defer { window.orderOut(nil) }
+        let ocean = SeaScene(mode: mode, model: model, size: size)
+        view.presentScene(ocean)
+        var now: TimeInterval = 1
+        func advance(_ frames: Int) {
+            for _ in 0..<frames { now += 1 / 60; ocean.update(now) }
+        }
+        func descendents(_ node: SKNode) -> [SKNode] { [node] + node.children.flatMap(descendents) }
+        func live(_ thing: Thing) -> ThingNode {
+            descendents(ocean).compactMap { $0 as? ThingNode }.first { $0.id == thing.id }!
+        }
+        func movePointer(_ x: CGFloat, _ y: CGFloat) {
+            let local = ocean.convertPoint(toView: CGPoint(x: x, y: -y))
+            let event = NSEvent.mouseEvent(with: .mouseMoved, location: view.convert(local, to: nil),
+                                           modifierFlags: [], timestamp: now, windowNumber: window.windowNumber,
+                                           context: nil, eventNumber: 1, clickCount: 0, pressure: 0)!
+            ocean.hoverMoved(event)
+        }
+        func scroll(_ delta: CGFloat, _ count: Int) {
+            for i in 0..<count { ocean.feedScroll(deltaY: delta, precise: true, momentum: false, began: i == 0) }
+        }
+        func verifiesTarget(_ thing: Thing) {
+            let item = live(thing), aim = ocean.headlampAim
+            precondition(aim.followsBuoy && aim.point == CGPoint(x: item.x, y: item.y))
+        }
+        advance(80)
+        model.selectedID = first.id
+        movePointer(23, 115)
+        precondition(!ocean.headlampAim.followsBuoy && abs(ocean.headlampAim.point!.x - 23) < 0.1)
+        scroll(-90, 5); advance(85)
+        verifiesTarget(first)
+        let before = ocean.headlampAim.point!
+        movePointer(318, 360)
+        verifiesTarget(first)
+        live(first).vy = 165
+        advance(4)
+        verifiesTarget(first)
+        precondition(abs(ocean.headlampAim.point!.y - before.y) > 0.5)
+        scroll(-65, 2); advance(120)
+        verifiesTarget(first)
+        let ship = descendents(ocean).compactMap { $0 as? SubmarineNode }.first!
+        let target = ocean.headlampAim.point!, origin = ship.bowLensWorld
+        let expected = atan2(target.y - origin.y, target.x - origin.x)
+        let error = ship.beamWorldAngle - expected
+        precondition(abs(atan2(sin(error), cos(error))) < 0.35, "Beam failed to turn toward the buoy")
+
+        model.selectedID = second.id
+        verifiesTarget(second)
+        model.selectedID = creature.id
+        precondition(!ocean.headlampAim.followsBuoy)
+        model.selectedID = nil
+        precondition(!ocean.headlampAim.followsBuoy && abs(ocean.headlampAim.point!.x - 318) < 0.1)
+        model.selectedID = second.id
+        try store.transact { $0.remove(second.id, how: .settled) }
+        model.reload()
+        precondition(model.selectedID == second.id && !ocean.headlampAim.followsBuoy)
+
+        model.selectedID = first.id
+        model.update(first.id) { $0.kind = .idea }
+        precondition(!ocean.headlampAim.followsBuoy)
+        model.update(first.id) { $0.kind = .task }
+        advance(30)
+        verifiesTarget(first)
+        scroll(90, 24); advance(45)
+        if mode == .popup { scroll(90, 5); advance(55) }
+        precondition(model.selectedID == first.id && !ocean.headlampAim.followsBuoy)
+        print("PASS: \(mode) headlamp follows the live buoy through motion and scrolling, retargets, and returns to pointer aim")
+    }
+
 }

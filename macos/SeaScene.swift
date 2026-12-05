@@ -1175,6 +1175,19 @@ final class SeaView: SKView {
         return dx * dx + dy * dy <= 1.0
     }
 
+    /// Recompute from the current scene's live node every frame. Selection is
+    /// shared, but the camera and buoy positions belong to this particular sea.
+    var headlampAim: (point: CGPoint?, followsBuoy: Bool) {
+        let diving = mode == .popup ? depthMode == .under : camY > 12
+        if diving, isSceneVisible, !model.captureOpen,
+           let selected = model.selected, selected.kind == .task,
+           let buoy = nodes[selected.id], buoy.kind == .task, buoy.parent != nil,
+           !buoy.isHidden, !buoy.leaving, !buoy.carried, buoy.birth == nil {
+            return (CGPoint(x: buoy.x, y: buoy.y), true)
+        }
+        return (grab?.moved == true ? worldPointer : hoverWorld, false)
+    }
+
     private func viewPoint(_ event: NSEvent) -> CGPoint { let p = event.location(in: self); return CGPoint(x: p.x, y: -p.y) }
 
     func hoverMoved(_ event: NSEvent) {
@@ -1867,9 +1880,7 @@ final class SeaView: SKView {
         let subDepthFraction = min(1, max(0, (sub.y - subY) / max(120, thermoY - subY)))
         let subSwellY = (waterSurface.height(atWorldX: sub.x) - waterY) * 0.42 * max(0, 1 - subDepthFraction * 2)
         let subSwellSlope = waterSurface.slope(atWorldX: sub.x)
-        // Always derive hover aim in world coordinates from view-space cursor + current camY so scrolling tracks smoothly
-        let liveHoverWorld: CGPoint? = hoverViewPoint.map { CGPoint(x: $0.x, y: $0.y + camY) }
-        let aimPoint: CGPoint? = grab?.moved == true ? worldPointer : liveHoverWorld
+        let aim = headlampAim
         // In a scrolled chart, even while capture is open, dock in the clearest horizontal lane at subTargetY so the
         // open hatch never parks directly on top of a deep buoy.
         let useClearLane = !model.captureOpen || (mode == .chart && camY > 12)
@@ -1880,7 +1891,7 @@ final class SeaView: SKView {
                    patrolHalfWidth: model.captureOpen ? 0 : lane.patrolHalf, minX: subMinX, maxX: subMaxX,
                    swellOffset: subSwellY, swellSlope: subSwellSlope,
                    depthFraction: subDepthFraction,
-                   aimPoint: aimPoint,
+                   aimPoint: aim.point, followsBuoy: aim.followsBuoy,
                    dragFathom: dragFathom)
         // Softly dim the hull when a dense sea forces any item or label to overlap the sub, keeping items highest-contrast
         let subScale = abs(sub.xScale)
