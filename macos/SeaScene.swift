@@ -1009,6 +1009,7 @@ final class SeaView: SKView {
         camAnim = (camY, camTopUnder + 30, clock, 0.55, true); press = 0; depthMode = .under
         if !dived { dived = true; UserDefaults.standard.set(true, forKey: "hasDived") }
         NotificationCenter.default.post(name: Tips.didDive, object: nil)
+        SoundEffects.shared.play(.dive)
         waterSurface.heave(power: 135)
         splash(at: W / 2, power: 520); shake(7); bubbles(at: CGPoint(x: W / 2, y: waterY + 40), count: 38, spread: 280)
     }
@@ -1270,6 +1271,7 @@ final class SeaView: SKView {
         lastActive = clock
         sub.pulseCabin()
         sonarFX.fire(from: sub.bowLensWorld, maxRadius: max(W, H) * 1.2)
+        SoundEffects.shared.play(.sonar)
         NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
     }
 

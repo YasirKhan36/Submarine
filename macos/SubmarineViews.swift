@@ -1182,6 +1182,7 @@ struct CapturePanel: View {
         draftID = UUID()
         model.draft = nil
         model.add(t)
+        if model.problem == nil { SoundEffects.shared.play(.drop) }
         text = ""; parsed = Capture.parse(""); due = nil; dateText = ""; dateBad = false; earlyDays = nil; showWeather = false; showCalendar = false; touched = false; applyDefaults()
         withAnimation(.spring(response: 0.3)) { model.captureOpen = false }
     }
@@ -2251,6 +2252,7 @@ struct TideTable: View {
 struct SettingsPane: View {
     @ObservedObject var model: SeaModel
     @ObservedObject private var tips = Tips.shared
+    @ObservedObject private var soundEffects = SoundEffects.shared
     @State private var launchAtLogin = LaunchAtLogin.isEnabled
     var body: some View {
         ScrollView {
@@ -2259,6 +2261,7 @@ struct SettingsPane: View {
                     Toggle("Open Submarine when you sign in", isOn: $launchAtLogin)
                         .onChange(of: launchAtLogin) { try? LaunchAtLogin.setEnabled(launchAtLogin) }
                         .disabled(!LaunchAtLogin.isSupported)
+                    Toggle("Sound effects", isOn: $soundEffects.enabled)
                     Rectangle().fill(Ink.hairline).frame(height: 1)
                     HStack {
                         Text("Sea file")

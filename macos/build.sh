@@ -73,7 +73,7 @@ cat > "$staged/Contents/Info.plist" <<PLIST
 PLIST
 
 sdk="$(xcrun --show-sdk-path)"
-sources=(SubmarineCore.swift SubmarineBridge.swift SubmarineServices.swift SeaArt.swift SeaNodes.swift SeaScene.swift SubmarineViews.swift SubmarineOnboarding.swift SubmarineApp.swift)
+sources=(SubmarineCore.swift SubmarineBridge.swift SubmarineServices.swift SubmarineSoundEffects.swift SeaArt.swift SeaNodes.swift SeaScene.swift SubmarineViews.swift SubmarineOnboarding.swift SubmarineApp.swift)
 
 if [[ "$universal" == true ]]; then
     xcrun swiftc -parse-as-library -swift-version 5 -O \
@@ -91,6 +91,8 @@ else
         -target "$(uname -m)-apple-macosx14.0" -sdk "$sdk" \
         "${sources[@]}" -o "$staged/Contents/MacOS/submarine"
 fi
+
+cp -R Sounds "$staged/Contents/Resources/"
 
 if [[ -f scripts/generate-icon.swift ]]; then
     xcrun swift scripts/generate-icon.swift "$stage_dir/AppIcon.iconset"

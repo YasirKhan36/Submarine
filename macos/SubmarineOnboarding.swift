@@ -183,7 +183,7 @@ private struct Triangle: Shape {
 
 // MARK: - Welcome
 
-/// Three short pages: what it is, where it lives, two choices. Skippable from the first page.
+/// Three short pages: what it is, where it lives, and preferences. Skippable from the first page.
 struct WelcomeView: View {
     var iconVisible: () -> Bool
     var connect: () -> Void
@@ -191,6 +191,7 @@ struct WelcomeView: View {
     @State private var page = UserDefaults.standard.integer(forKey: "WelcomePage")
     @State private var openAtLogin = LaunchAtLogin.isEnabled
     @ObservedObject private var tips = Tips.shared
+    @ObservedObject private var soundEffects = SoundEffects.shared
     private let pages = 3
 
     var body: some View {
@@ -276,13 +277,15 @@ struct WelcomeView: View {
 
     private var choices: some View {
         VStack(spacing: 22) {
-            heading("Two quick choices", "You can change either of these later in Settings.")
+            heading("Set up Submarine", "You can change these later in Settings.")
             VStack(spacing: 0) {
                 choiceRow("Open Submarine when I sign in", detail: "So the periscope is always there.", isOn: $openAtLogin)
                     .disabled(!LaunchAtLogin.isSupported)
                     .onChange(of: openAtLogin) { try? LaunchAtLogin.setEnabled(openAtLogin) }
                 Divider().overlay(Ink.hairline).padding(.horizontal, 14)
                 choiceRow("Show me short tips as I go", detail: "A few one-time hints, then they're gone.", isOn: $tips.enabled)
+                Divider().overlay(Ink.hairline).padding(.horizontal, 14)
+                choiceRow("Sound effects", detail: "A livelier sea.", isOn: $soundEffects.enabled)
             }
             .background(Ink.card, in: RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(Ink.hairline))
