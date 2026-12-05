@@ -90,7 +90,9 @@ import Foundation
         let playing = current.flatMap { $0.player.isPlaying ? $0 : nil }
         guard playing.map({ cue.canReplace($0.cue) }) ?? true,
               let url = Bundle.main.url(forResource: name, withExtension: "wav", subdirectory: "Sounds"),
-              let next = try? AVAudioPlayer(contentsOf: url), next.play() else { return }
+              let next = try? AVAudioPlayer(contentsOf: url) else { return }
+        next.volume = 0.708 // -3 dB across the sound effects mix.
+        guard next.play() else { return }
 
         // Give a more important action or a reversal immediate feedback with a short fade.
         if let playing {
