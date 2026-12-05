@@ -199,8 +199,8 @@ def verify_release_and_cask(tmp: Path):
     assert refused_link.returncode != 0 and (install_target / "Submarine.app").is_symlink(), refused_link.stderr
     print("PASS: install.sh --to --uninstall removes Submarine.app and refuses foreign apps or symlinks")
 
-    # A non-executable resource exercises quarantine preservation without opening
-    # a quarantined bundle or changing system Gatekeeper policy.
+    # A quarantined resource checks the moved copy comes out clean (so it never runs translocated, where Sparkle
+    # can't update it) without opening a quarantined bundle or changing system Gatekeeper policy.
     move_source = tmp / "move-src" / "Submarine.app"
     move_source.parent.mkdir()
     run(["ditto", str(dist_dir / "Submarine.app"), str(move_source)])
@@ -230,10 +230,10 @@ def verify_release_and_cask(tmp: Path):
     run(["codesign", "--verify", "--strict", str(moved_app)])
     moved_icon = moved_app / "Contents" / "Resources" / "AppIcon.icns"
     qcheck = run(["/usr/bin/xattr", "-p", "com.apple.quarantine", str(moved_icon)], check=False)
-    assert qcheck.returncode == 0 and qcheck.stdout.strip() == "01c1;00000000;Safari;", qcheck.stderr
+    assert qcheck.returncode != 0, f"moved copy is still quarantined: {qcheck.stdout}"
     leftovers = [p for p in move_target.iterdir() if p.name.startswith(".Submarine-moving-")]
     assert not leftovers, f"AppMover left staging directories behind: {leftovers}"
-    print("PASS: AppMover preserves quarantine metadata and leaves no staging leftovers")
+    print("PASS: AppMover clears quarantine on the moved copy, keeps its signature valid, and leaves no staging leftovers")
 
 
 def verify_signed_feed(tmp):
@@ -258,8 +258,8 @@ def verify_signed_feed(tmp):
         "SUFeedURL": feed_url,
         "SUPublicEDKey": public,
         "SUEnableAutomaticChecks": True,
-        "SUAutomaticallyUpdate": False,
-        "SUAllowsAutomaticUpdates": False,
+        "SUAutomaticallyUpdate": True,
+        "SUAllowsAutomaticUpdates": True,
         "SUEnableSystemProfiling": False,
         "SUVerifyUpdateBeforeExtraction": True,
         "SURequireSignedFeed": True,

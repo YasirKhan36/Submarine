@@ -84,9 +84,13 @@ def migrate(previous, candidate, root):
         shutil.rmtree(old)
         sidecar = sea / "buoy-stacks.json"
         sidecar.write_bytes(b"[]\n")
+        undated_id = next(r["id"] for r in json.loads(run([executable, "--list", "--json"], env=env).stdout) if r["title"] == "Undated task")
+        descriptions = sea / "descriptions.json"
+        descriptions.write_text(json.dumps({undated_id: "kept across old writers"}))
         old_reply = old_mcp("tools/call", name="drop_in", arguments={"title": "Written by pre-update MCP"})
         assert not old_reply["isError"], old_reply
         assert sidecar.read_bytes() == b"[]\n"
+        assert json.loads(descriptions.read_text()) == {undated_id: "kept across old writers"}, "an old v1.0.0 writer must not erase descriptions"
         rows = json.loads(run([executable, "--list", "--json"], env=env).stdout)
         assert {row["title"] for row in rows} == {"Dated task", "Undated task", "Written by pre-update MCP"}
         assert "Archived task" in run([executable, "--gone"], env=env).stdout
@@ -117,7 +121,7 @@ def gui(candidate, fixture, root):
     with ThreadingHTTPServer(("127.0.0.1", 0), partial(Handler, directory=web)) as server:
         Thread(target=server.serve_forever, daemon=True).start()
         try:
-            for mode in ["tampered-feed", "tampered-zip", "offline", "up-to-date", "install"]:
+            for mode in ["tampered-feed", "tampered-zip", "offline", "up-to-date", "install", "background"]:
                 case = root / mode
                 case.mkdir()
                 identifier = "local.submarine.updatefixture." + uuid.uuid4().hex
@@ -171,6 +175,11 @@ def gui(candidate, fixture, root):
                             assert "edit pending on disk: true" in contents, diagnostic
                             assert "pending edit and preferences survived" in outcome, diagnostic
                             assert "confirmed Install Update" in contents and "confirmed Install and Relaunch" in contents, diagnostic
+                        elif mode == "background":
+                            assert build == "7" and requested_zip, diagnostic
+                            assert "restart offered for 1.0.3, edit pending on disk: true" in contents, diagnostic
+                            assert "Install Update" not in contents, diagnostic
+                            assert "restarted into the update, pending edit survived" in outcome, diagnostic
                         elif mode == "tampered-zip":
                             assert build == "6" and requested_zip, diagnostic
                             assert "confirmed Install Update" in contents and "Install and Relaunch" not in contents, diagnostic

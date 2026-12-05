@@ -55,6 +55,16 @@ import Foundation
             finish("ERROR: App delegate did not configure its updater")
             return
         }
+        if mode == "background" {
+            if build == "7" {
+                let saved = (try? model.store.load())?.contains { $0.title == "Edit pending before Sparkle relaunched" } == true
+                finish(saved && updates.readyVersion == nil ? "restarted into the update, pending edit survived" :
+                    "ERROR: Background relaunch state edit=\(saved), ready=\(updates.readyVersion ?? "nil")")
+            } else {
+                waitForBackgroundDownload(updates, model: model)
+            }
+            return
+        }
         if mode == "install" && build == "7" {
             let saved = (try? model.store.load())?.contains { $0.title == "Edit pending before Sparkle relaunched" } == true
             let preference = defaults.string(forKey: "calendarID") == "isolated-calendar-fixture"
@@ -75,6 +85,37 @@ import Foundation
         // Changing the automatic preference reschedules Sparkle's background
         // cycle. Wait for that housekeeping before initiating a manual check.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.checkWhenReady() }
+    }
+
+    /// Nothing may appear on screen: the update downloads quietly and the app offers a restart.
+    private func waitForBackgroundDownload(_ updates: SubmarineUpdates, model: SeaModel) {
+        guard updates.checksAutomatically else { finish("ERROR: Configured fixture did not default to automatic checks"); return }
+        var started = false
+        let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if !started {
+                    guard updates.canCheck else { return }
+                    started = true
+                    self.record("starting background check")
+                    updates.checkInBackground()
+                    return
+                }
+                if let window = NSApp.windows.first(where: { $0.isVisible && !$0.className.contains("StatusBar") }) {
+                    self.finish("ERROR: A background update put up a window: \(window.title)")
+                    return
+                }
+                guard let ready = updates.readyVersion else { return }
+                guard let thing = model.things.first else { self.finish("ERROR: Fixture sea has no editable task"); return }
+                self.timer?.invalidate()
+                model.updateDebounced(thing.id) { $0.title = "Edit pending before Sparkle relaunched" }
+                let pending = (try? model.store.load())?.first?.title != "Edit pending before Sparkle relaunched"
+                self.record("restart offered for \(ready), edit pending on disk: \(pending)")
+                updates.restartToUpdate()
+            }
+        }
+        self.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     private func checkWhenReady() {
@@ -116,10 +157,6 @@ import Foundation
             if let button = buttons.first(where: { $0.title == "Install Update" }), !clickedInstall {
                 guard mode == "install" || mode == "tampered-zip" else {
                     finish("ERROR: Unexpected install offer")
-                    return
-                }
-                guard !buttons.contains(where: { $0.title == "Automatically download and install updates in the future" }) else {
-                    finish("ERROR: An automatic-install option was available")
                     return
                 }
                 clickedInstall = true

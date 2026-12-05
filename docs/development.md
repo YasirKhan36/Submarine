@@ -6,7 +6,9 @@ Requires Swift 6 from Xcode 16 or the Command Line Tools. There is no Xcode proj
 |---|---|
 | `macos/SubmarineCore.swift` | The model, placement rules (`Sea`), wording (`Say`), quick-capture parsing, the JSON store, and the command line. Foundation only. |
 | `macos/BuoyStacks.swift` | Persistent pair links and locked pair operations alongside the v2 sea file. |
-| `macos/BuoyLayout.swift` | Measured surface labels, pair slots, handle geometry, and hold timing. |
+| `macos/BuoyLayout.swift` | Measured surface titles and their rendering, pair slots, and handle geometry. |
+| `macos/StackRig.swift` | The steel cradle under a stacked pair: its geometry, artwork, and catch animation. |
+| `macos/DepthRuler.swift` | The popup's depth ruler: the drawn hairline, ticks and knob that set how far ahead the resting view reaches. |
 | `macos/FloaterOutings.swift` | App-session pacing shared by both scenes. |
 | `macos/SubmarineUpdates.swift` | AppKit-owned Sparkle controller and update settings. |
 | `macos/SubmarineBridge.swift` | `submarine --mcp` (the MCP server agents use), the launcher, and the Claude / Codex / Claude Code connection writers. Foundation only. |
@@ -64,7 +66,7 @@ The DMG and ZIP contain the same verified bundle. `--notes PATH` embeds the rele
 3. Download the older updater-enabled candidate through a browser. Run the update from **Check for Updates…**, confirm download and installation, and check the bundle path and build after relaunch. Leave an edit pending before installing. Verify that the same Calendar permission and selected calendar behave as expected. Test macOS 14 and a current macOS release, Apple Silicon and Intel, a standard account using an admin-installed app, and a downloaded or translocated copy. Keep notes on Apple’s prompts and the DMG recovery path where a supported setup blocks the in-app update.
 4. Serve a modified appcast, then a valid appcast with a modified ZIP. The original app should stay usable in both cases. Leave an MCP server connected during replacement and check that a reconnect uses the new executable. Exercise Homebrew’s explicit upgrade and confirm it can manage a cask after Sparkle replaces the bundle.
 
-`python3 tests/package.py` checks signed fixtures, altered feed and ZIP bytes, version order, draft asset names, package layout, and Gatekeeper metadata preservation. The offscreen buoy test uses `tests/buoys.swift`. The updater GUI probe uses the real app delegate and Sparkle UI in isolated bundle IDs with a loopback feed. It exercises install and relaunch without changing trust settings or testing browser quarantine, OS permissions, or an admin-owned installation.
+`python3 tests/package.py` checks signed fixtures, altered feed and ZIP bytes, version order, draft asset names, package layout, and quarantine clearing on the moved copy. The offscreen sea test (`tests/buoys.swift`: stacking, peeling, labels, headlamp at the real popup size) and the floater pacing test (`tests/floaters.swift`) compile with the app sources, the same way CI's "Sea scene and floater pacing" step does: swap `@main` out of `SubmarineApp.swift` as in the GUI probe command below, then `xcrun swiftc -swift-version 5 -parse-as-library "${app_sources[@]}" .build/TestSubmarineApp.swift tests/buoys.swift -o .build/buoys-test && .build/buoys-test`. The updater GUI probe uses the real app delegate and Sparkle UI in isolated bundle IDs with a loopback feed. It exercises install and relaunch without changing trust settings or testing browser quarantine, OS permissions, or an admin-owned installation.
 
 ```sh
 mkdir -p .build

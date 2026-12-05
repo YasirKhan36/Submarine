@@ -368,6 +368,29 @@ struct Capture: Equatable {
     var due: Date?
     var kind: Kind?
     var pinned: Bool
+    /// Everything after the first "Title: description" separator (": ", " — ", " – "). It keeps the title short
+    /// enough to read in the sea; the rest becomes the one-line description shown when you click it.
+    var description: String = ""
+
+    /// Lead-ins that are part of a title rather than a title of their own ("Re: budget numbers").
+    private static let titlePrefixes: Set<String> = ["re", "fw", "fwd", "note", "todo", "ps", "aside", "update", "question"]
+
+    /// Splits "Title: description" at the first separator. Never on a plain hyphen ("Anne - Marie", "Q3 - Q4"),
+    /// and never after a lead-in like "Re:". Nothing is dropped: without a clean split the text stays the title.
+    static func splitTitle(_ text: String) -> (title: String, description: String) {
+        let separators = [": ", " — ", " – "]
+        let hits = separators.compactMap { sep in text.range(of: sep).map { ($0, sep) } }
+        guard let first = hits.min(by: { $0.0.lowerBound < $1.0.lowerBound }) else { return (text, "") }
+        let head = text[..<first.0.lowerBound].trimmingCharacters(in: .whitespaces)
+        let tail = text[first.0.upperBound...].trimmingCharacters(in: .whitespaces)
+        guard !head.isEmpty, !tail.isEmpty, !titlePrefixes.contains(head.lowercased()) else { return (text, "") }
+        return (head, tail)
+    }
+
+    /// A title is long when it no longer reads at a glance on a buoy.
+    static func isLongTitle(_ title: String) -> Bool {
+        title.split(whereSeparator: \.isWhitespace).count > 5 || title.count > 32
+    }
 
     private static func dueMarker(in words: [String], now: Date, calendar: Calendar) -> (index: Int, date: Date)? {
         for marker in ["due", "by", "in"] {
@@ -387,13 +410,20 @@ struct Capture: Equatable {
         var pinned = false
         if words.first == "~" { kind = .idea; words.removeFirst() }
         if words.last == "!" { pinned = true; words.removeLast() }
+        // Title and description first, so a date phrase can never swallow the description after it.
+        let split = splitTitle(words.joined(separator: " "))
+        var head = split.title.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+        var tail = split.description.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
         var due: Date?
-        // Look for a trailing "due|by <when>" or "in <n><unit>".
-        if let match = dueMarker(in: words, now: now, calendar: calendar) {
-            due = match.date
-            words.removeSubrange(match.index...)
+        // A trailing "due|by <when>" or "in <n><unit>", on the title or else at the end of the description. The
+        // date words must be the whole rest of that part, so nothing after them is lost.
+        if let match = dueMarker(in: head, now: now, calendar: calendar) {
+            due = match.date; head.removeSubrange(match.index...)
+        } else if let match = dueMarker(in: tail, now: now, calendar: calendar) {
+            due = match.date; tail.removeSubrange(match.index...)
         }
-        return Capture(title: words.joined(separator: " "), due: due, kind: kind, pinned: pinned)
+        return Capture(title: head.joined(separator: " "), due: due, kind: kind, pinned: pinned,
+                       description: tail.joined(separator: " "))
     }
 
     static func strippingKindToken(_ text: String) -> String {
@@ -429,6 +459,8 @@ struct Capture: Equatable {
         let endOf = { (day: Date) -> Date in Sea.deadline(on: day, calendar: calendar) }
         if p == "today" { return endOf(today) }
         if p == "tomorrow" || p == "tmr" { return endOf(calendar.date(byAdding: .day, value: 1, to: today)!) }
+        // "3d", "2w", "1m", "3 days": the same spans as "in 3d", typed the way the quick picks read.
+        if p.first?.isNumber == true, !p.hasPrefix("in "), let span = date(from: "in " + p, now: now, calendar: calendar) { return span }
         if p.hasPrefix("in ") {
             let spec = p.dropFirst(3).replacingOccurrences(of: " ", with: "")
             let digits = spec.prefix { $0.isNumber }
@@ -443,10 +475,12 @@ struct Capture: Equatable {
             }
             return calendar.date(byAdding: component, value: n, to: endOf(today))
         }
-        let weekdays = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
         let isNext = p.hasPrefix("next ")
         let bare = isNext ? p.dropFirst(5).trimmingCharacters(in: .whitespaces) : p
-        if let i = weekdays.firstIndex(where: { bare.hasPrefix($0) }) {
+        // A whole weekday name only: "fri" or "friday", never the start of "fri: bring the card" or "monster".
+        let names = [["sun", "sunday"], ["mon", "monday"], ["tue", "tues", "tuesday"], ["wed", "weds", "wednesday"],
+                     ["thu", "thur", "thurs", "thursday"], ["fri", "friday"], ["sat", "saturday"]]
+        if let i = names.firstIndex(where: { $0.contains(bare) }) {
             let current = calendar.component(.weekday, from: today) - 1
             var ahead = (i - current + 7) % 7
             if ahead == 0 { ahead = 7 }
@@ -671,7 +705,7 @@ enum CommandLineTool {
             switch command {
             case "--add":
                 guard let text = value("--add"), !text.trimmingCharacters(in: .whitespaces).isEmpty else {
-                    output("Usage: submarine --add \"text [due fri|in 2w]\" [--creature] [--buoyancy 0-1] [--surface] [--early N]")
+                    output("Usage: submarine --add \"Title[: description] [due fri|in 2w]\" [--description TEXT] [--creature] [--buoyancy 0-1] [--surface] [--early N]")
                     return 2
                 }
                 let capture = Capture.parse(text)
@@ -688,11 +722,20 @@ enum CommandLineTool {
                 thing.pinned = capture.pinned || args.contains("--surface") || plainTask
                 thing.source = "Command line"
                 try store.transact { $0.add(thing) }
+                // Both given: keep both rather than drop either.
+                let description = [capture.description, value("--description") ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+                if !description.isEmpty { try store.setDescription(description, for: thing.id) }
                 output("\(thing.kind.label): \(thing.title) — \(Say.whereIs(thing))")
             case "--list":
                 let sorted = try store.load().sorted { Sea.fathom($0) < Sea.fathom($1) }
                 if args.contains("--json") {
-                    let data = try JSONSerialization.data(withJSONObject: sorted.map(row), options: [.prettyPrinted, .sortedKeys])
+                    let descriptions = try store.readDescriptions()
+                    let rows = sorted.map { t -> [String: Any] in
+                        var r = row(t)
+                        if let d = descriptions[t.id] { r["description"] = d }
+                        return r
+                    }
+                    let data = try JSONSerialization.data(withJSONObject: rows, options: [.prettyPrinted, .sortedKeys])
                     output(String(decoding: data, as: UTF8.self))
                 } else if sorted.isEmpty {
                     output("The sea is empty.")

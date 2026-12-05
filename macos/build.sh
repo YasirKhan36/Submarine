@@ -78,7 +78,7 @@ cat > "$staged/Contents/Info.plist" <<PLIST
 PLIST
 
 sdk="$(xcrun --show-sdk-path)"
-sources=(SubmarineCore.swift BuoyStacks.swift SubmarineBridge.swift SubmarineServices.swift SeaArt.swift BuoyLayout.swift SeaNodes.swift FloaterOutings.swift SeaScene.swift SubmarineViews.swift SubmarineOnboarding.swift SubmarineUpdates.swift SubmarineApp.swift)
+sources=(SubmarineCore.swift BuoyStacks.swift Descriptions.swift SubmarineBridge.swift SubmarineServices.swift SeaArt.swift BuoyLayout.swift StackRig.swift DepthRuler.swift SeaNodes.swift FloaterOutings.swift SeaScene.swift SubmarineViews.swift SubmarineOnboarding.swift SubmarineUpdates.swift SubmarineApp.swift)
 compiler=(xcrun swiftc -parse-as-library -swift-version 5 -O -sdk "$sdk")
 
 if [[ "$sparkle" == true ]]; then
@@ -112,8 +112,8 @@ PY_CONFIG
         plutil -insert SUFeedURL -string "$feed" "$info"
         plutil -insert SUPublicEDKey -string "$public_key" "$info"
         plutil -insert SUEnableAutomaticChecks -bool YES "$info"
-        plutil -insert SUAutomaticallyUpdate -bool NO "$info"
-        plutil -insert SUAllowsAutomaticUpdates -bool NO "$info"
+        plutil -insert SUAutomaticallyUpdate -bool YES "$info"
+        plutil -insert SUAllowsAutomaticUpdates -bool YES "$info"
         plutil -insert SUEnableSystemProfiling -bool NO "$info"
         plutil -insert SUVerifyUpdateBeforeExtraction -bool YES "$info"
         plutil -insert SURequireSignedFeed -bool YES "$info"

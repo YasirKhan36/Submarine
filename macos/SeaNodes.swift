@@ -9,6 +9,9 @@ import SpriteKit
 
 @MainActor final class ThingNode: SKNode {
     static func labelFontSize(scale: CGFloat) -> CGFloat { 10.5 * max(scale, 0.85) }
+    /// Surface titles: a slightly larger humanist face, rendered as a card (see TitleCard).
+    static func titleFont(scale: CGFloat) -> NSFont { TitleCard.font(size: 9.5 * max(scale, 0.85)) }
+    static func detailFont(scale: CGFloat) -> NSFont { TitleCard.detailFont(size: 8.5 * max(scale, 0.85)) }
 
     let id: UUID
     var kind: Kind
@@ -61,13 +64,38 @@ import SpriteKit
     // Labels (9-slice SKSpriteNode pill — zero per-frame SKShapeNode tessellation)
     private let labelPill = SKSpriteNode(texture: Art.labelPill)
     private let label = SKLabelNode(), labelShadow = SKLabelNode(), sub = SKLabelNode()
-    private lazy var extraLabels = (0..<2).map { _ in (label: SKLabelNode(), shadow: SKLabelNode()) }
     private var surfaceTitle: BuoyTitle?
-    private var surfaceLabelsInstalled = false
     private var surfaceTitleOffset: CGFloat?
     private var surfaceTitleWidth: CGFloat = 0
+    private let titleCard = SKSpriteNode()
+    private var cardKey = ""
+    private var titleFade: CGFloat = 1
+    /// True while this label shows more than at rest (a full title, or a description underneath).
+    private(set) var titleExpanded = false
+    /// Hidden while the buoy is held, so its title doesn't trail under it and cover the buoy it's dropped on.
+    var titleTucked = false {
+        didSet { if titleTucked != oldValue { titleCard.alpha = titleTucked ? 0 : titleFade } }
+    }
 
     func placeBuoyTitle(top: CGFloat? = nil) { surfaceTitleOffset = top }
+    /// Sideways slide the sea layout gives this title so it clears a neighbour's without dropping a line.
+    var labelNudge: CGFloat = 0
+    /// Fades this label while a neighbour's expanded label sits over it, so the two never read as one.
+    func fadeTitle(toward target: CGFloat) {
+        titleFade += (target - titleFade) * 0.3
+        titleCard.alpha = titleTucked ? 0 : titleFade
+    }
+    /// The lower buoy of a stack wears the steel cradle's collar instead of its lantern.
+    private(set) var stackBase = false
+    func setStackBase(_ on: Bool) {
+        guard on != stackBase else { return }
+        stackBase = on
+        if kind == .task && renderUp { disc.texture = on ? Art.buoySurfaceDeck : Art.buoySurface }
+        pennantFlag.isHidden = on || !hasPennant
+    }
+    /// Set by the scene while this buoy rides in a cradle, so it leans with the buoy underneath.
+    var riderTilt: CGFloat?
+    var bodyTilt: CGFloat { buoy.zRotation }
     // Weather cloud & rain
     private let cloudSprite = SKSpriteNode()
     private let lightningGlow = SKSpriteNode(texture: Art.softGlow)
@@ -330,12 +358,8 @@ import SpriteKit
 
     func labelWorldRect() -> CGRect {
         let labelY = labelVerticalOffset
-        if let title = surfaceTitle {
-            let width = min(surfaceTitleWidth + 4, max(24, title.width + 4))
-            return CGRect(x: x + labelOffsetX - width / 2, y: y - labelY - 1, width: width, height: title.height + 2)
-        }
-        let w = max(24, renderedLabelWidth)
-        return CGRect(x: x + labelOffsetX - w / 2 - 4, y: y - labelY - 2, width: w + 8, height: 18)
+        let size = titleCard.size
+        return CGRect(x: x + labelOffsetX - size.width / 2, y: y - labelY - TitleCard.padY, width: size.width, height: size.height)
     }
 
     func clampLabels(leftBound: CGFloat, rightBound: CGFloat) {
@@ -343,17 +367,11 @@ import SpriteKit
         let halfW = renderedLabelWidth / 2
         let minC = leftBound + halfW
         let maxC = rightBound - halfW
-        let cx = minC <= maxC ? min(max(x, minC), maxC) : (leftBound + rightBound) / 2
+        let cx = minC <= maxC ? min(max(x + labelNudge, minC), maxC) : (leftBound + rightBound) / 2
         labelOffsetX = cx - x
         label.position = CGPoint(x: labelOffsetX, y: labelY)
         labelShadow.position = CGPoint(x: labelOffsetX + 0.6, y: labelY - 0.8)
-        if let title = surfaceTitle {
-            for (index, pair) in extraLabels.enumerated() {
-                let y = labelY - CGFloat(index + 1) * title.lineHeight
-                pair.label.position = CGPoint(x: labelOffsetX, y: y)
-                pair.shadow.position = CGPoint(x: labelOffsetX + 0.6, y: y - 0.8)
-            }
-        }
+        titleCard.position = CGPoint(x: labelOffsetX, y: labelY + TitleCard.padY)
         if labelPill.alpha > 0 {
             let pw = renderedLabelWidth + 12
             labelPill.size = CGSize(width: pw, height: 16)
@@ -374,10 +392,9 @@ import SpriteKit
 
     func apply(_ t: Thing, up: Bool, r newR: CGFloat, depthNorm: CGFloat, nightSky: Bool,
                selected: Bool, expanded: Bool, maxLabelWidth: CGFloat, visibleWidth: CGFloat,
-               storm: Double?, raining: Bool, sub subText: String, buoyTitle: BuoyTitle? = nil) {
+               storm: Double?, raining: Bool, sub subText: String, buoyTitle: BuoyTitle? = nil, description: String = "") {
         kind = t.kind
         surfaceTitleOffset = nil
-        let previousTitle = surfaceTitle
         surfaceTitle = buoyTitle
         surfaceTitleWidth = maxLabelWidth
         renderUp = up
@@ -438,7 +455,7 @@ import SpriteKit
         let stateChanged = (cachedUp != up) || (cachedKind != kind) || (cachedSelected != selected) || sizeChanged
         if stateChanged {
             cachedUp = up; cachedKind = kind; cachedSelected = selected
-            disc.texture = up ? Art.buoySurface : Art.buoyDeep
+            disc.texture = up ? (stackBase ? Art.buoySurfaceDeck : Art.buoySurface) : Art.buoyDeep
             buoy.isHidden = kind != .task; bloom.isHidden = kind != .idea
             // Subtle water-depth darkening while keeping buoys unmistakably high-contrast
             let deepDim = up ? 1.0 : max(0.84, 1.0 - depthNorm * 0.16)
@@ -482,75 +499,45 @@ import SpriteKit
         let trimmedSource = t.source?.trimmingCharacters(in: .whitespacesAndNewlines)
         let activeSource = (kind == .task && trimmedSource?.isEmpty == false) ? trimmedSource : nil
         hasPennant = activeSource != nil
-        pennantFlag.isHidden = !hasPennant
+        pennantFlag.isHidden = !hasPennant || stackBase
         if cachedSource != activeSource {
             cachedSource = activeSource
             if let src = activeSource { pennantFlag.color = Self.pennantColor(for: src) }
         }
 
-        // Label caching & clamping budget
-        let maxWKey = Int(maxLabelWidth.rounded())
-        let visWKey = Int(visibleWidth.rounded())
-        if let title = buoyTitle {
-            if previousTitle != title {
-                if !surfaceLabelsInstalled {
-                    for pair in extraLabels {
-                        for node in [pair.label, pair.shadow] {
-                            node.fontName = "HelveticaNeue-Medium"
-                            node.fontSize = Self.labelFontSize(scale: scale)
-                            node.fontColor = node === pair.label ? .white : labelShadow.fontColor
-                            node.horizontalAlignmentMode = .center
-                            node.verticalAlignmentMode = .top
-                            node.zPosition = node === pair.label ? 0.7 : 0.6
-                            addChild(node)
-                        }
-                    }
-                    surfaceLabelsInstalled = true
-                }
-                label.fontName = "HelveticaNeue-Medium"; labelShadow.fontName = label.fontName
-                label.text = title.lines.first
-                labelShadow.text = label.text
-                for (i, pair) in extraLabels.enumerated() {
-                    let text = i + 1 < title.lines.count ? title.lines[i + 1] : nil
-                    pair.label.text = text; pair.shadow.text = text
-                }
-                renderedLabelWidth = title.width
-                restLabelWidth = title.width
+        // Labels: one boxless card for every kind and depth. Built only when what it shows changes.
+        let full = t.title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let focusText = selected ? (description.isEmpty ? (buoyTitle == nil ? subText : "") : description) : ""
+        let cardInputs = "\(full)|\(buoyTitle?.lines.joined(separator: "\n") ?? "-")|\(Int(maxLabelWidth))|\(Int(visibleWidth))|\(expanded)|\(selected)|\(focusText)|\(scale)|\(kind.rawValue)"
+        if cardInputs != cardKey || titleCard.parent == nil {
+            cardKey = cardInputs
+            if titleCard.parent == nil {
+                titleCard.anchorPoint = CGPoint(x: 0.5, y: 1)
+                titleCard.zPosition = 0.7
+                addChild(titleCard)
+                for node in [label, labelShadow, sub, labelPill] as [SKNode] { node.isHidden = true }
             }
-        } else if previousTitle != nil || cachedTitle != t.title || cachedMaxW != maxWKey || cachedVisibleW != visWKey || cachedExpanded != expanded || cachedBold != selected {
-            if previousTitle != nil {
-                for pair in extraLabels { pair.label.text = nil; pair.shadow.text = nil }
-            }
-            cachedTitle = t.title; cachedMaxW = maxWKey; cachedVisibleW = visWKey; cachedExpanded = expanded; cachedBold = selected
-            let fontSize = Self.labelFontSize(scale: scale)
-            let restFont = Art.font(size: fontSize, bold: false)
-            let restFit = Art.truncate(t.title, maxWidth: max(24, maxLabelWidth), font: restFont)
-            restLabelWidth = restFit.width
-            isTruncatedAtRest = restFit.truncated
-            let drawFont = Art.font(size: fontSize, bold: selected)
-            let activeFit = expanded
-                ? Art.truncate(t.title, maxWidth: max(40, visibleWidth - 12), font: drawFont)
-                : (selected ? Art.truncate(t.title, maxWidth: max(24, maxLabelWidth), font: drawFont) : restFit)
-            label.text = activeFit.text
-            labelShadow.text = activeFit.text
-            renderedLabelWidth = activeFit.width
-            label.fontName = selected ? "HelveticaNeue-Bold" : "HelveticaNeue-Medium"
-            labelShadow.fontName = label.fontName
+            let font = Self.titleFont(scale: scale)
+            let rest = buoyTitle ?? BuoyTitle(full, width: max(24, maxLabelWidth), font: font, maxLines: 1)
+            let clipped = rest.lines.joined(separator: " ") != full
+            isTruncatedAtRest = clipped
+            // Selecting or hovering a clipped title shows all of it, wrapping up to three lines.
+            let room = min(max(rest.width, 170), visibleWidth - 24)
+            let shown = expanded && clipped ? BuoyTitle(full, width: room, font: font, maxLines: 3) : rest
+            let detail = focusText.isEmpty ? nil
+                : BuoyTitle(focusText, width: max(shown.width, room), font: Self.detailFont(scale: scale), maxLines: 2)
+            let tint = kind == .task ? nil : (bloomColor.blended(withFraction: 0.74, of: .white) ?? .white)
+            titleCard.texture = TitleCard.texture(shown, detail: detail, font: font, detailFont: Self.detailFont(scale: scale),
+                                                  lit: selected || expanded, tint: tint)
+            titleCard.size = TitleCard.size(shown, detail: detail)
+            titleCard.isHidden = false
+            renderedLabelWidth = titleCard.size.width
+            restLabelWidth = TitleCard.size(rest).width
+            titleExpanded = shown != rest || detail != nil
         }
-        let showPill = buoyTitle == nil && expanded && isTruncatedAtRest
-        labelPill.alpha = showPill ? 1 : 0
-        labelPill.isHidden = !showPill
         zPosition = expanded ? 50 : 0
-        if cachedSubText != subText {
-            cachedSubText = subText
-            sub.text = subText
-            subWidth = subText.isEmpty ? 0 : Art.textWidth(subText, font: Art.font(size: 9 * max(scale, 0.85), bold: false, mono: false))
-        }
-        let showSub = buoyTitle == nil && selected && !subText.isEmpty
-        sub.alpha = showSub ? 1 : 0
-        sub.isHidden = !showSub
         if kind == .task && !up {
-            let showChain = !showSub
+            let showChain = !(selected && titleExpanded)
             mooringChain.alpha = showChain ? (0.24 + depthNorm * 0.16) : 0
             mooringChain.isHidden = !showChain
         }
@@ -665,7 +652,7 @@ import SpriteKit
         }
 
         if kind == .task {
-            let tilt = onSurface ? -atan(waveSlope) : -max(-0.42, min(0.42, vx * 0.001))
+            let tilt = riderTilt ?? (onSurface ? -atan(waveSlope) : -max(-0.42, min(0.42, vx * 0.001)))
             let stretch = 1 + min(0.16, abs(vy) / 2200)
             buoy.zRotation = tilt; buoy.xScale = 1 / stretch; buoy.yScale = stretch
 
@@ -687,7 +674,7 @@ import SpriteKit
             }
 
             // Fresnel lantern beacon: pulses with deadline urgency, glows softly warm when item has notes or headlamp lit
-            if currentStorm > 0.08 && renderUp {
+            if currentStorm > 0.08 && renderUp && !stackBase {
                 let rate = currentRaining ? 4.4 : (1.5 + currentStorm * 2.0)
                 let blink = pow(max(0, sin(clock * rate + phase)), 2.2)
                 beaconGlow.isHidden = blink < 0.01
@@ -695,7 +682,7 @@ import SpriteKit
                 beaconGlow.color = currentRaining
                     ? NSColor(red: 1.0, green: 0.46, blue: 0.28, alpha: 1)
                     : NSColor(red: 0.98, green: 0.78, blue: 0.36, alpha: 1)
-            } else if hasNotes || lit > 0.05 {
+            } else if (hasNotes || lit > 0.05) && !stackBase {
                 let warmPulse = 0.26 + 0.08 * CGFloat(sin(clock * 1.4 + phase))
                 beaconGlow.isHidden = false
                 beaconGlow.alpha = min(0.85, (hasNotes ? warmPulse : 0) + lit * 0.55)

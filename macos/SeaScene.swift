@@ -32,11 +32,90 @@ final class SeaView: SKView {
     // MARK: geometry
     private var W: CGFloat { size.width }
     private var H: CGFloat { size.height }
+    /// The menu-bar popup's size. The sky keeps its height; the extra room goes to the water.
+    static let popupSize = CGSize(width: 400, height: 540)
     private var waterY: CGFloat { mode == .popup ? 210 : 135 }
     private var surfaceLabelDepth: CGFloat = 0
     private var deepTop: CGFloat { waterY + max(mode == .popup ? 110 : 82, surfaceLabelDepth + 56) }
     /// The timed water: from just under the surface down to the thermocline (three months).
-    private var timedH: CGFloat { mode == .popup ? 1000 : max(380, H - deepTop - 96) }
+    private var timedH: CGFloat { mode == .popup ? popupTimedH : max(380, H - deepTop - 96) }
+
+    /// How far ahead the popup's resting view reaches before you dive: its zoom. A glance should hold the next few
+    /// days, not one empty day or a whole overwhelming week, so it defaults to three. You change it deliberately, by
+    /// dragging the depth ruler at the water's right edge (or resetting in Settings); scrolling still dives.
+    static let popupReachKey = "popupReachDays"
+    static let popupReachDefault: Double = 3
+    static let popupReachRange: ClosedRange<Double> = 1...90
+    static var popupReachDays: Double {
+        let saved = UserDefaults.standard.double(forKey: popupReachKey)
+        return popupReachRange.contains(saved) ? saved : popupReachDefault
+    }
+    private static let restingDeepTop: CGFloat = 210 + 110
+    private static var restingReachY: CGFloat { popupSize.height - restingDeepTop - 50 }
+    /// The timed column (90 days, log scale) is sized so `days` from now sits just above the popup's bottom edge at
+    /// rest, leaving room for its buoy and title.
+    static func popupTimedHeight(reach days: Double) -> CGFloat {
+        (restingReachY / CGFloat(Sea.depth(days: days))).rounded()
+    }
+    /// The reach a timed column of this height gives, for dragging the ruler.
+    static func popupReach(timedHeight: CGFloat) -> Double {
+        let reach = Sea.days(depth: Double(restingReachY / max(1, timedHeight)))
+        return min(max(reach, popupReachRange.lowerBound), popupReachRange.upperBound)
+    }
+    /// Let go within a few points of a tick and the reach settles on it exactly.
+    static func snappedReach(_ reach: Double) -> Double {
+        let column = popupTimedHeight(reach: reach)
+        let near = DepthRuler.ticks.map(\.days).min { abs(Sea.depth(days: $0) - Sea.depth(days: reach)) < abs(Sea.depth(days: $1) - Sea.depth(days: reach)) }!
+        return abs(CGFloat(Sea.depth(days: near) - Sea.depth(days: reach))) * column < 7 ? near : reach
+    }
+    private var popupTimedH = SeaScene.popupTimedHeight(reach: SeaScene.popupReachDays)
+    private let ruler = DepthRuler()
+    /// While the ruler is held: the depth (0...1 of the timed column) under the finger, which follows it.
+    private var rulerGrab: Double?
+    private var reachOverride: Double?
+    private var rulerReveal: CGFloat = 0
+    private var rulerX: CGFloat { W - 9 }
+
+    private func rulerGrabStart(_ wp: CGPoint) -> Bool {
+        guard mode == .popup, abs(wp.x - rulerX) < 11, wp.y > deepTop - 6, wp.y < thermoY + 8 else { return false }
+        let knobY = deepY(days: reachOverride ?? Self.popupReachDays)
+        let onKnob = abs(wp.y - knobY) < 14
+        // A floater wandering under the line is still a floater: only the knob outranks it.
+        guard onKnob || itemHit(at: wp) == nil else { return false }
+        // The knob, or anywhere on the line: that point is then pulled along with the pointer.
+        let y = onKnob ? knobY : wp.y
+        rulerGrab = max(0.08, fathom(atDeepY: y))
+        reachOverride = Self.popupReachDays
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        return true
+    }
+
+    private func rulerDragged(_ wp: CGPoint) {
+        guard let held = rulerGrab else { return }
+        let column = max(40, (wp.y - deepTop) / CGFloat(held))
+        let reach = Self.popupReach(timedHeight: column)
+        if let old = reachOverride, DepthRuler.ticks.contains(where: { (old < $0.days) != (reach < $0.days) }) {
+            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)   // a click past each tick
+        }
+        reachOverride = reach
+    }
+
+    private func rulerReleased() {
+        guard rulerGrab != nil, let reach = reachOverride else { return }
+        rulerGrab = nil
+        let settled = Self.snappedReach(reach)
+        UserDefaults.standard.set(settled, forKey: Self.popupReachKey)
+        reachOverride = nil
+    }
+
+    private func updateRuler(dt: TimeInterval) {
+        guard mode == .popup else { ruler.isHidden = true; return }
+        let near = hoverWorld.map { abs($0.x - rulerX) < 28 && $0.y > deepTop - 10 } ?? false
+        let want: CGFloat = rulerGrab != nil || near ? 1 : 0
+        rulerReveal += (want - rulerReveal) * min(1, CGFloat(dt) * 9)
+        ruler.layout(x: rulerX, y: { self.deepY(days: $0) }, reach: reachOverride ?? Self.popupReachDays,
+                     reveal: rulerReveal, dragging: rulerGrab != nil)
+    }
     /// Where the water stops keeping time. Below it is the Still Deep.
     var thermoY: CGFloat { deepTop + timedH }
     /// The Still Deep grows with what rests in it, so a year (or ten) of ideas never piles up.
@@ -152,9 +231,22 @@ final class SeaView: SKView {
     private var ghost: ThingNode?
     private let bird = Bird()
     private var carries: [(bird: Bird, lead: ThingNode, lower: ThingNode?)] = []
-    private let stackPreview = SKSpriteNode(texture: Art.pingRing)
-    private let stackGripLine = SKSpriteNode(color: NSColor(red: 0.98, green: 0.8, blue: 0.46, alpha: 0.85),
-                                             size: CGSize(width: 2, height: 1))
+    /// Steel cradles, keyed by the lower buoy. They stand up under a held buoy before it's dropped, and fold away
+    /// when a pair comes apart.
+    private var rigs: [UUID: StackRig] = [:]
+    /// A buoy falling into its cradle, keyed by the upper buoy: offset from its seat (world, y down) and fall speed.
+    private struct StackCatch { var offset: CGPoint; var v: CGFloat; var bounces: Int }
+    private var catches: [UUID: StackCatch] = [:]
+    /// Where a released buoy was when its stack was saved; turned into a catch once the pair is laid out.
+    private var pendingCatch: [UUID: (from: CGPoint, vy: CGFloat, at: TimeInterval)] = [:]
+    private var riders: Set<UUID> = []
+    /// Hairline leaders from a buoy down to a label that had to step below its neighbours', keyed by the buoy.
+    private var leaders: [UUID: SKSpriteNode] = [:]
+    private let stackCaption = SKSpriteNode()
+    private var stackCaptionText = ""
+    private var stackCandidateID: UUID?
+    /// Last frame's drop target, so the held buoy can rise and hover over a cradle that can take it.
+    private var hoverCandidate: (target: UUID, ok: Bool)?
     private var seenArrivals: Set<UUID> = []
     private var hoveredID: UUID?
     private var labelWidthCache: [String: CGFloat] = [:]
@@ -201,12 +293,9 @@ final class SeaView: SKView {
         planktonWake.zPosition = 6.7; world.addChild(planktonWake)
         lastSonarSeq = model.sonarPingSeq
         world.addChild(bird.node); bird.node.zPosition = 8
-        stackPreview.zPosition = 6.2; stackPreview.alpha = 0
-        stackPreview.color = NSColor(red: 0.98, green: 0.8, blue: 0.46, alpha: 1)
-        stackPreview.colorBlendFactor = 1
-        world.addChild(stackPreview)
-        stackGripLine.zPosition = 4.9; stackGripLine.alpha = 0
-        world.addChild(stackGripLine)
+        world.addChild(ruler); ruler.zPosition = 4.8
+        stackCaption.zPosition = 7.5; stackCaption.alpha = 0; stackCaption.isHidden = true
+        world.addChild(stackCaption)
         world.addChild(bottleBird.node); bottleBird.node.zPosition = 8
         // Place submarine behind thingLayer (5) so diving never covers foreground buoys, creatures, or labels.
         world.addChild(sub); sub.zPosition = 4.5; sub.setScale(mode == .popup ? 1 : 0.85)
@@ -509,7 +598,8 @@ final class SeaView: SKView {
 
     private func buildOverlay() {
         overlay.removeAllChildren()
-        // No rulers, ticks or zone names in the water: depth reads from the light, the thermocline and the sub's dial.
+        // No zone names in the water: depth reads from the light, the thermocline and the sub's dial. The popup's one
+        // concession is the faint depth ruler on its right edge (`DepthRuler`), which is also its zoom control.
     }
 
     // MARK: placement (X -> Y)
@@ -532,6 +622,10 @@ final class SeaView: SKView {
     private struct Layout {
         var restX: [UUID: CGFloat] = [:]
         var buoyTitles: [UUID: BuoyTitle] = [:]
+        /// Extra drop for titles on the second, staggered line of a crowded surface.
+        var titleDrop: [UUID: CGFloat] = [:]
+        /// Sideways slide of a surface title off its buoy's centre, so near neighbours don't force a step down.
+        var titleNudge: [UUID: CGFloat] = [:]
         var stackOf: [UUID: BuoyStack] = [:]
         var visibleStacks: [BuoyStack] = []
         var labelMaxW: [UUID: CGFloat] = [:]
@@ -547,7 +641,7 @@ final class SeaView: SKView {
 
     private func naturalLabelWidth(_ title: String) -> CGFloat {
         if let w = labelWidthCache[title] { return w }
-        let w = Art.textWidth(title, font: Art.font(size: ThingNode.labelFontSize(scale: scaleK), bold: false))
+        let w = Art.textWidth(title, font: ThingNode.titleFont(scale: scaleK))
         labelWidthCache[title] = w
         return w
     }
@@ -648,10 +742,11 @@ final class SeaView: SKView {
             result.visibleStacks.append(stack)
             for id in stack.members { result.stackOf[id] = stack }
         }
-        // Use the first urgency-sorted member to place the pair, but always lay out
-        // the upper title first within its shared slot.
+        // A pair takes the place of its lower buoy, the one floating in the water. That's the buoy that was dropped
+        // onto, so a fresh stack never slides away mid-catch; only the gap the lifted buoy left closes up.
         var placed = Set<UUID>()
         let groups: [[Thing]] = buoys.compactMap { thing in
+            if let stack = result.stackOf[thing.id], stack.top == thing.id { return nil }
             guard placed.insert(thing.id).inserted else { return nil }
             if let stack = result.stackOf[thing.id], let top = liveBuoys[stack.top], let bottom = liveBuoys[stack.bottom] {
                 placed.formUnion(stack.members)
@@ -664,25 +759,55 @@ final class SeaView: SKView {
         let wants = groups.map { group -> CGFloat in
             group.map { thing in
                 let bodyWidth = max(28, radius(thing, k: result.k, up: true) * 2 + 12)
-                let naturalWidth = max(bodyWidth, naturalLabelWidth(thing.title) + 6)
+                let naturalWidth = max(bodyWidth, naturalLabelWidth(thing.title) + TitleCard.padX * 2 + 4)
                 return thing.id == activeDraft?.id ? max(naturalWidth, mode == .popup ? 72 : 96) : naturalWidth
             }.max() ?? 24
         }
         let slots = BuoyLayout.row(wants: wants, left: leftBound, width: usableWidth, cap: mode == .popup ? 130 : 175, gap: 6)
-        let font = Art.font(size: ThingNode.labelFontSize(scale: scaleK))
+        let font = ThingNode.titleFont(scale: scaleK)
         var labelDepth: CGFloat = 0
+        // Titles wrap at a fixed measure, not at their slot: a short title is never clipped because its neighbours
+        // are close. Then each column's block of titles is placed like a label on a chart: on the highest line where
+        // it touches no label already placed, scanning left to right. A spaced-out sea stays on one line; only
+        // labels that would actually collide step down, and those get a leader line up to their buoy.
+        let cap: CGFloat = mode == .popup ? 130 : 175
+        let titleWidth = floor(cap - 2 - TitleCard.padX * 2)
+        var labelBlocks: [CGRect] = []
         for (group, slot) in zip(groups, slots) {
-            let titleWidth = floor(slot.width - 2)
-            let base = group[group.count - 1]
-            var depth = BuoyLayout.titleTop(radius: radius(base, k: result.k, up: true))
-            for thing in group {
-                let title = BuoyTitle(thing.title, width: titleWidth, font: font)
+            let titles = group.map { BuoyTitle($0.title, width: titleWidth, font: font) }
+            for (thing, title) in zip(group, titles) {
                 result.restX[thing.id] = slot.x
                 result.labelMaxW[thing.id] = titleWidth
                 result.buoyTitles[thing.id] = title
-                depth += title.height + BuoyLayout.titleGap
             }
-            labelDepth = max(labelDepth, depth)
+            let top = BuoyLayout.titleTop(radius: radius(group[group.count - 1], k: result.k, up: true))
+            let height = titles.reduce(CGFloat.zero) { $0 + TitleCard.size($1).height + BuoyLayout.titleGap }
+            let width = titles.map { TitleCard.size($0).width }.max() ?? 24
+            // Same clamp the node applies, so the footprint here is where the label really lands.
+            let center = min(max(slot.x, leftBound + width / 2), max(leftBound + width / 2, rightBound - width / 2))
+            // A label slides sideways before it steps down: shifted, it still reads as the same row; dropped, it starts
+            // a staircase. It may slide only while its buoy stays well inside its span, so ownership stays obvious.
+            let maxNudge = min(30, max(0, width / 2 - 12))
+            let lowest = leftBound + width / 2, highest = max(lowest, rightBound - width / 2)
+            var drop: CGFloat = 0, nudge: CGFloat = 0
+            while true {
+                let row = CGRect(x: center - width / 2 - 4, y: top + drop, width: width + 8, height: height)
+                let hits = labelBlocks.filter { $0.intersects(row) }
+                if hits.isEmpty { labelBlocks.append(row); break }
+                let right = (hits.map(\.maxX).max() ?? row.minX) - row.minX + 0.5
+                let left = row.maxX - (hits.map(\.minX).min() ?? row.maxX) + 0.5
+                var placed: CGRect?
+                for shift in [right, -left] where abs(shift) <= maxNudge {
+                    let c = min(max(center + shift, lowest), highest)
+                    guard abs(c - center) <= maxNudge else { continue }
+                    let moved = row.offsetBy(dx: c - center, dy: 0)
+                    if !labelBlocks.contains(where: { $0.intersects(moved) }) { placed = moved; nudge = c - center; break }
+                }
+                if let placed { labelBlocks.append(placed); break }
+                drop = (hits.map { $0.maxY }.max() ?? row.maxY) - top + 3   // + a little air for the swell
+            }
+            for thing in group { result.titleDrop[thing.id] = drop; result.titleNudge[thing.id] = nudge }
+            labelDepth = max(labelDepth, top + drop + height)
         }
         let previousDeepTop = deepTop
         surfaceLabelDepth = labelDepth
@@ -701,6 +826,8 @@ final class SeaView: SKView {
         if let d = activeDraft, result.restX[d.id] == nil { deep.append(d) }
         if !deep.isEmpty {
             let bandH: CGFloat = mode == .popup ? 48 : 38
+            // The popup's depth ruler runs down the right edge of the water; deep buoys keep clear of it.
+            let deepWidth = usableWidth - (mode == .popup ? 18 : 0), deepRight = rightBound - (mode == .popup ? 18 : 0)
             let gap: CGFloat = 10
             let deepCap: CGFloat = mode == .popup ? 120 : 160
             let ys = deep.map { deepY(fathom: result.fathom[$0.id] ?? Sea.fathom($0, now: now)) }
@@ -709,13 +836,13 @@ final class SeaView: SKView {
             var xs: [CGFloat] = []
             for (i, t) in deep.enumerated() {
                 let overlap = ys.filter { abs($0 - ys[i]) < bandH }.count
-                let avail = (usableWidth - CGFloat(max(0, overlap - 1)) * gap) / CGFloat(max(1, overlap))
+                let avail = (deepWidth - CGFloat(max(0, overlap - 1)) * gap) / CGFloat(max(1, overlap))
                 let maxW = min(deepCap, max(38, avail))
                 let fitW = min(naturalLabelWidth(t.title), maxW)
                 let slotW = max(fitW, radius(t, k: 1, up: false) * 2 + 10)
                 maxWs.append(maxW)
                 slotWs.append(slotW)
-                let span = max(0, usableWidth - slotW)
+                let span = max(0, deepWidth - slotW)
                 xs.append(leftBound + slotW / 2 + stableFrac(t.id) * span)
             }
             let passes = isPreview ? 4 : 20
@@ -734,7 +861,7 @@ final class SeaView: SKView {
                 }
                 for i in 0..<deep.count {
                     let lo = leftBound + slotWs[i] / 2
-                    let hi = max(lo, rightBound - slotWs[i] / 2)
+                    let hi = max(lo, deepRight - slotWs[i] / 2)
                     xs[i] = min(max(xs[i], lo), hi)
                 }
             }
@@ -745,9 +872,12 @@ final class SeaView: SKView {
         }
         return result
     }
+    /// Every task buoy is one size, on the surface and under it: depth already says when it comes back, so size
+    /// carries nothing extra. A crowded surface shrinks them all together, so the deep never looks bigger.
+    /// Creatures keep their buoyancy-sized bodies.
     private func radius(_ t: Thing, k: CGFloat, up: Bool) -> CGFloat {
-        let b = CGFloat(t.buoyancy), base: CGFloat = t.kind == .task ? 11 + 11 * b : 10 + 9 * b
-        return base * scaleK * (t.kind == .task ? BuoyLayout.bodyScale * (up ? k : 1) : 1)
+        if t.kind == .task { return BuoyLayout.taskRadius * scaleK * BuoyLayout.bodyScale * k }
+        return (10 + 9 * CGFloat(t.buoyancy)) * scaleK
     }
 
     private func rest(_ t: Thing, x: CGFloat, r: CGFloat, now: Date, phase: Double, ideaSwim: CGFloat, cachedUp: Bool? = nil, cachedFathom: Double? = nil, allowFloat: Bool = true) -> CGPoint {
@@ -792,12 +922,10 @@ final class SeaView: SKView {
     func setOutingVisibility(_ showing: Bool) {
         model.floaterOutings.setVisible(outingScene, showing)
         if !showing {
+            if rulerGrab != nil { rulerReleased() }
             for id in floaters.keys where floaters[id]?.outing != nil { forgetFloater(id) }
             if grab != nil {
                 grab = nil
-                stackHold = nil
-                stackPreview.alpha = 0
-                stackGripLine.alpha = 0
                 taskInSky = false
                 if bird.state == .approach || bird.state == .ready { bird.retreat(from: clock) }
             }
@@ -808,7 +936,9 @@ final class SeaView: SKView {
     private func updateOutings(_ things: [Thing], layout: Layout, previewing: Bool) {
         let visible = isSceneVisible
         setOutingVisibility(visible)
-        let interacting = previewing || grab != nil || bottleGrab != nil || model.selectedID != nil || model.captureOpen
+        // Any recent input (pointing, scrolling, clicking, typing) holds an outing back; a few idle seconds let one go.
+        // A selection alone doesn't: in the window something is nearly always selected.
+        let interacting = previewing || grab != nil || bottleGrab != nil || model.captureOpen || clock - lastActive < 4
         guard visible, !model.things.isEmpty,
               model.floaterOutings.canBegin(scene: outingScene, interacting: interacting) else { return }
         let candidates = things.compactMap { thing -> UUID? in
@@ -1161,7 +1291,6 @@ final class SeaView: SKView {
         var movingPair: BuoyStackDrag? { stack?.stack.bottom == id ? stack : nil }
     }
     private var grab: Grab?
-    private var stackHold: BuoyStackHold?
     private var assembledStacks: Set<UUID> = []
 
     private var pointer = CGPoint.zero      // view-local, y down
@@ -1253,8 +1382,9 @@ final class SeaView: SKView {
         prevDragWorld = worldPointer
         revealing = nil
         taskInSky = false; bottleInSky = false
-        grab = nil; stackHold = nil
+        grab = nil
         bottleGrab = nil   // a press always starts fresh, even if the last release never arrived
+        if rulerGrabStart(worldPointer) { return }
         if bottleGrabStart(worldPointer) { return }
         if Tips.shared.open { Tips.shared.open = false }   // a click elsewhere rolls the tip back up
         if let pick = itemHit(at: worldPointer) {
@@ -1370,6 +1500,7 @@ final class SeaView: SKView {
     override func mouseDragged(with event: NSEvent) {
         lastActive = clock
         pointer = viewPoint(event)
+        if rulerGrab != nil { rulerDragged(worldPointer); return }
         if var g = grab, !g.titleOnly, !g.moved, hypot(pointer.x - g.start.x, pointer.y - g.start.y) > 5 {
             g.moved = true; g.secondClick = false; grab = g; lastClick = nil
         }
@@ -1389,9 +1520,10 @@ final class SeaView: SKView {
         lastActive = clock
         pointer = viewPoint(event)
         defer {
-            grab = nil; stackHold = nil; stackPreview.alpha = 0; stackGripLine.alpha = 0
+            grab = nil
             prevDragWorld = nil; wasDragBelowThermocline = nil
         }
+        if rulerGrab != nil { rulerReleased(); return }
         if let b = bottleGrab { bottleGrab = nil; bottleReleased(b); return }
         guard let g = grab, let node = nodes[g.id] else { lastClick = nil; return }
         if !g.moved {
@@ -1419,17 +1551,32 @@ final class SeaView: SKView {
             }
             return
         }
-        if let peeled = g.stack, !model.peelBuoy(peeled) {
+        if g.stack != nil, g.movingPair == nil, overOwnCradle(g) != nil {
+            // Changed its mind: the buoy drops back into its own cradle and the pair stays together.
+            pendingCatch[node.id] = (CGPoint(x: node.x, y: node.y), node.vy, clock)
             if bird.state == .approach || bird.state == .ready { bird.retreat(from: clock) }
             return
         }
-        if let hold = stackHold, let source = g.surfaceThing, hold.progress(at: clock) >= 1,
-           let target = stackTarget(for: g), hold.matches(target.id, at: pointer) {
-            if model.linkBuoys(top: source, bottom: hold.target) {
-                selectBurst(at: CGPoint(x: node.x, y: node.y), radius: node.r)
-                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        if let peeled = g.stack {
+            guard model.peelBuoy(peeled) else {
+                if bird.state == .approach || bird.state == .ready { bird.retreat(from: clock) }
+                return
             }
-            return
+            // Relieved of the weight, the lower buoy bobs up while its cradle folds away.
+            if let lower = nodes[peeled.stack.bottom] {
+                lower.vy -= 110
+                ripple(at: lower.x, scale: 0.8)
+                NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+            }
+        }
+        if let candidate = stackCandidate(for: g), candidate.reason == nil, let source = g.surfaceThing {
+            // Drop and catch: the pair is saved now, and the buoy falls into the cradle that's standing under it.
+            let from = CGPoint(x: node.x, y: node.y)
+            if model.linkBuoys(top: source, bottom: candidate.target) {
+                pendingCatch[source.id] = (from, node.vy, clock)
+                if bird.state == .approach || bird.state == .ready { bird.retreat(from: clock) }
+                return
+            }
         }
         if pointer.x < -6 || pointer.x > W + 6 { letDrift(node); return }
         if node.kind == .task && bird.state == .ready && bird.targetID == node.id { startCarry(node, from: bird); shake(2); return }
@@ -1442,43 +1589,72 @@ final class SeaView: SKView {
         release(node, detached: !g.attached, grab: g)
     }
 
-    private func stackTarget(for grab: Grab) -> Thing? {
-        guard grab.moved, grab.stack == nil, grab.attached, let source = grab.surfaceThing,
-              !taskInSky, pointer.x >= leftBound, pointer.x <= rightBound,
-              !model.buoyStacks.contains(where: { $0.members.contains(source.id) }) else { return nil }
+    /// The surfaced buoy a held buoy is hovering over, close enough to drop onto. `reason` explains why it can't
+    /// take it, so the sea can say so instead of silently refusing.
+    private func stackCandidate(for grab: Grab) -> (target: Thing, reason: String?)? {
+        guard grab.moved, grab.stack == nil, let source = grab.surfaceThing, let dragged = nodes[source.id],
+              !taskInSky, pointer.x >= leftBound, pointer.x <= rightBound else { return nil }
         let aim = CGPoint(x: worldPointer.x - grab.offset.dx, y: worldPointer.y - grab.offset.dy)
         let now = Date()
-        return model.things.filter { target in
-            guard BuoyStack.compatible(source, target, calendar: .current),
-                  Sea.isUp(target, now: now), let node = nodes[target.id],
-                  !node.leaving, !node.falling, !node.traveling, node.birth == nil,
-                  !model.buoyStacks.contains(where: { $0.members.contains(target.id) }) else { return false }
-            return abs(aim.x - node.x) <= max(14, node.r) && abs(aim.y - node.y) <= 22
-        }.min {
-            abs(aim.x - (nodes[$0.id]?.x ?? aim.x)) < abs(aim.x - (nodes[$1.id]?.x ?? aim.x))
+        var best: (thing: Thing, distance: CGFloat)?
+        for target in model.things where target.id != source.id && target.kind == .task && Sea.isUp(target, now: now) {
+            guard let node = nodes[target.id], node.kind == .task, !node.leaving, !node.falling, !node.traveling,
+                  !node.carried, node.birth == nil else { continue }
+            let lift = BuoyLayout.lift(top: dragged.r, bottom: node.r)
+            // Anywhere on or above it counts: dropping a buoy onto another is the whole gesture. The catch area
+            // grows once a cradle is up, so a wobbly hand doesn't lose it.
+            let reach = max(26, node.r * 2.2) * (stackCandidateID == target.id ? 1.4 : 1)
+            let dx = abs(aim.x - node.x)
+            // From the waterline up to the sky line, where the bird takes over.
+            guard dx <= reach, aim.y >= min(skyLimit, node.y - lift - 30), aim.y <= node.y + node.r + 14 else { continue }
+            let distance = hypot(dx, max(0, aim.y - (node.y - lift)) * 0.5)
+            if best == nil || distance < best!.distance { best = (target, distance) }
         }
+        guard let target = best?.thing else { return nil }
+        if model.buoyStacks.contains(where: { $0.members.contains(target.id) || $0.members.contains(source.id) }) {
+            return (target, "Stacks hold two buoys")
+        }
+        guard BuoyStack.compatible(source, target, calendar: .current) else {
+            return (target, (source.due == nil) != (target.due == nil) ? "Dated and undated tasks don't stack" : "Only same-day deadlines stack")
+        }
+        return (target, nil)
     }
 
-    private func updateStackPreview() {
-        guard let grab, let target = stackTarget(for: grab), let lower = nodes[target.id],
-              let upper = nodes[grab.id] else {
-            stackHold = nil; stackPreview.alpha = 0
+    /// A stacked top buoy, lifted, is back over its own cradle: letting go there re-seats it instead of peeling.
+    private func overOwnCradle(_ grab: Grab) -> ThingNode? {
+        guard grab.moved, let stack = grab.stack, grab.movingPair == nil, !taskInSky,
+              let lower = nodes[stack.stack.bottom], let top = nodes[grab.id] else { return nil }
+        let aim = CGPoint(x: worldPointer.x - grab.offset.dx, y: worldPointer.y - grab.offset.dy)
+        let lift = BuoyLayout.lift(top: top.r, bottom: lower.r)
+        let reach = max(26, lower.r * 2.2) * 1.4
+        guard abs(aim.x - lower.x) <= reach, aim.y >= min(skyLimit, lower.y - lift - 30), aim.y <= lower.y + lower.r + 14 else { return nil }
+        return lower
+    }
+
+    private func showStackCaption(_ text: String?, warn: Bool, above node: ThingNode?) {
+        guard let text, let node else {
+            stackCaption.alpha = max(0, stackCaption.alpha - 0.12)
+            stackCaption.isHidden = stackCaption.alpha <= 0.01
             return
         }
-        if stackHold?.matches(target.id, at: pointer) != true {
-            stackHold = BuoyStackHold(target: target, anchor: pointer, began: clock)
+        if text != stackCaptionText {
+            stackCaptionText = text
+            let art = StackRigArt.caption(text, warn: warn)
+            stackCaption.texture = art; stackCaption.size = CGSize(width: art.size().width / 3, height: art.size().height / 3)   // drawn @3x
+            stackCaption.setScale(0.8)
+            stackCaption.run(.scale(to: 1, duration: 0.16), withKey: "pop")
         }
-        let progress = stackHold?.progress(at: clock) ?? 0
-        let dy = BuoyLayout.lift(top: upper.r, bottom: lower.r)
-        stackPreview.position = CGPoint(x: lower.x, y: -(lower.y - dy))
-        let diameter = upper.r * (2.5 + progress * 0.65)
-        stackPreview.size = CGSize(width: diameter, height: diameter)
-        stackPreview.alpha = 0.34 + progress * 0.66
+        stackCaption.isHidden = false
+        stackCaption.alpha = min(1, stackCaption.alpha + 0.18)
+        let half = stackCaption.size.width / 2
+        let x = min(max(node.x, leftBound + half), rightBound - half)
+        stackCaption.position = CGPoint(x: x, y: -(node.y - node.r * 1.9 - 16))
     }
 
-    private func positionBuoyStacks(_ layout: Layout) {
+    private func positionBuoyStacks(_ layout: Layout, dt: CGFloat) {
         assembledStacks.removeAll(keepingCapacity: true)
-        stackGripLine.alpha = 0
+        var standing: [UUID: (topR: CGFloat, solidity: CGFloat, height: CGFloat)] = [:]
+        var nowRiding: Set<UUID> = []
         for stack in layout.visibleStacks {
             guard let top = nodes[stack.top], let lower = nodes[stack.bottom],
                   !top.leaving, !lower.leaving, !top.falling, !lower.falling,
@@ -1486,22 +1662,181 @@ final class SeaView: SKView {
                   top.wasUp, lower.wasUp, let topTitle = layout.buoyTitles[stack.top],
                   grab?.moved != true || grab?.id != top.id else { continue }
             assembledStacks.insert(stack.id)
-            let lift = BuoyLayout.lift(top: top.r, bottom: lower.r)
-            top.x = lower.x; top.y = lower.y - lift
-            top.vx = lower.vx; top.vy = lower.vy
-            let titleTop = BuoyLayout.titleTop(radius: lower.r)
-            top.placeBuoyTitle(top: titleTop + lift)
-            lower.placeBuoyTitle(top: titleTop + topTitle.height + BuoyLayout.titleGap)
-            let moving = grab?.moved == true && grab?.movingPair?.stack.id == stack.id
-            if moving {
-                stackGripLine.position = CGPoint(x: lower.x, y: -(lower.y - lift / 2))
-                stackGripLine.size.height = lift
-                stackGripLine.alpha = 0.85
+            standing[lower.id] = (top.r, 1, 1)
+            let geometry = StackRigGeometry(bottomR: lower.r, topR: top.r)
+            let tilt = lower.bodyTilt
+            let seat = CGPoint(x: lower.x - geometry.lift * sin(tilt), y: lower.y - geometry.lift * cos(tilt))
+            if let start = pendingCatch.removeValue(forKey: top.id) {
+                catches[top.id] = StackCatch(offset: CGPoint(x: start.from.x - seat.x, y: min(-6, start.from.y - seat.y)),
+                                             v: max(-120, start.vy), bounces: 0)
             }
+            var fall: CGFloat = lower.vy
+            if var c = catches[top.id] {
+                c.v += 2400 * dt
+                c.offset.y += c.v * dt
+                c.offset.x *= CGFloat(exp(-16 * Double(dt)))
+                if c.offset.y >= 0 && c.v > 0 {
+                    c.offset.y = 0
+                    if c.bounces == 0 { stackLanded(top: top, lower: lower, speed: c.v) }
+                    c.bounces += 1
+                    c.v = -c.v * 0.28
+                }
+                fall = c.v
+                if c.bounces >= 3 || (c.bounces > 0 && abs(c.v) < 30 && c.offset.y > -0.5) {
+                    catches[top.id] = nil
+                } else {
+                    catches[top.id] = c
+                }
+                top.x = seat.x + c.offset.x; top.y = seat.y + c.offset.y
+            } else {
+                top.x = seat.x; top.y = seat.y
+            }
+            top.vx = lower.vx; top.vy = fall
+            top.riderTilt = tilt
+            nowRiding.insert(top.id)
+            let titleTop = BuoyLayout.titleTop(radius: lower.r) + (layout.titleDrop[lower.id] ?? 0)
+            top.placeBuoyTitle(top: titleTop + geometry.lift)
+            lower.placeBuoyTitle(top: titleTop + TitleCard.size(topTitle).height + BuoyLayout.titleGap)
             top.draw(clock: clock, onSurface: false, waveSlope: 0)
             top.clampLabels(leftBound: leftBound, rightBound: rightBound)
             lower.clampLabels(leftBound: leftBound, rightBound: rightBound)
         }
+        for id in riders.subtracting(nowRiding) { nodes[id]?.riderTilt = nil; catches[id] = nil }
+        pendingCatch = pendingCatch.filter { clock - $0.value.at < 0.5 }   // a pair that never appeared doesn't fall later
+        riders = nowRiding
+
+        // While a buoy is held over another, the cradle stands up under it: solid when it can take it, and a
+        // caption either way so the rule is never a mystery.
+        var candidateNode: ThingNode?
+        hoverCandidate = nil
+        if let grab, grab.moved, let stack = grab.stack, grab.movingPair == nil, let held = nodes[grab.id] {
+            // Lifting a stacked top doesn't fold its cradle at once: it waits, so the buoy can go back.
+            if let lower = overOwnCradle(grab) {
+                candidateNode = held
+                hoverCandidate = (lower.id, true)
+                standing[lower.id] = (held.r, 0.7, 1)
+                showStackCaption("Let go to put it back", warn: false, above: held)
+            } else {
+                standing[stack.stack.bottom] = (held.r, 0.3, 0.38)
+            }
+        } else if let grab, let candidate = stackCandidate(for: grab), let lower = nodes[candidate.target.id], let held = nodes[grab.id] {
+            candidateNode = held
+            hoverCandidate = (candidate.target.id, candidate.reason == nil)
+            if candidate.reason == nil {
+                if standing[lower.id] == nil || standing[lower.id]!.solidity < 1 { standing[lower.id] = (held.r, 0.7, 1) }
+                showStackCaption("Let go to stack", warn: false, above: held)
+            } else {
+                showStackCaption(candidate.reason, warn: true, above: held)
+            }
+            if stackCandidateID != candidate.target.id {
+                stackCandidateID = candidate.target.id
+                if candidate.reason == nil {
+                    lower.vy -= 40
+                    NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+                }
+            }
+        } else {
+            stackCandidateID = nil
+        }
+        if candidateNode == nil { showStackCaption(nil, warn: false, above: nil) }
+        // While a single surfaced task is held, every buoy that could take it shows a faint folded cradle.
+        if let grab, grab.moved, grab.stack == nil, let source = grab.surfaceThing, let held = nodes[source.id], !taskInSky,
+           !model.buoyStacks.contains(where: { $0.members.contains(source.id) }) {
+            let now = Date()
+            for target in model.things where target.id != source.id && standing[target.id] == nil && target.kind == .task {
+                guard Sea.isUp(target, now: now), BuoyStack.compatible(source, target, calendar: .current),
+                      let node = nodes[target.id], !node.leaving, !node.carried, node.wasUp,
+                      !model.buoyStacks.contains(where: { $0.members.contains(target.id) }) else { continue }
+                standing[target.id] = (held.r, 0.32, 0.38)
+            }
+        }
+
+        for (id, want) in standing where rigs[id] == nil {
+            guard let lower = nodes[id] else { continue }
+            let rig = StackRig()
+            rig.fit(StackRigGeometry(bottomR: lower.r, topR: want.topR))
+            // A pair that's already together (a fresh launch, an Undo) appears assembled; a new cradle unfolds.
+            if want.solidity == 1 && catches.isEmpty && pendingCatch.isEmpty { rig.deploy = want.height }
+            thingLayer.addChild(rig)
+            rigs[id] = rig
+        }
+        var retired: [UUID] = []
+        for (id, rig) in rigs {
+            guard let lower = nodes[id], !lower.leaving else { retired.append(id); continue }
+            if let want = standing[id] {
+                rig.fit(StackRigGeometry(bottomR: lower.r, topR: want.topR))
+                rig.deployTarget = want.height
+                rig.solidity = want.solidity
+            } else {
+                rig.deployTarget = 0
+            }
+            rig.step(dt)
+            rig.position = CGPoint(x: lower.x, y: -lower.y)
+            rig.zRotation = lower.bodyTilt
+            rig.zPosition = lower.zPosition
+            lower.setStackBase(rig.deployTarget >= 0.99 || rig.deploy > 0.7)
+            if rig.retired { retired.append(id) }
+        }
+        for id in retired {
+            rigs[id]?.removeFromParent(); rigs[id] = nil
+            nodes[id]?.setStackBase(false)
+        }
+    }
+
+    private func drawLeaders(_ layout: Layout) {
+        var wanted: [UUID: (from: CGPoint, to: CGPoint, alpha: CGFloat)] = [:]
+        for (id, drop) in layout.titleDrop where drop > 1 {
+            let stack = layout.stackOf[id]
+            if let stack, stack.bottom != id { continue }   // one leader per column, from the buoy in the water
+            guard let buoy = nodes[id], buoy.wasUp, !buoy.leaving, !buoy.carried, grab?.id != id,
+                  let labelOwner = nodes[stack?.top ?? id], !labelOwner.isHidden else { continue }
+            let label = labelOwner.labelWorldRect()
+            let from = CGPoint(x: buoy.x, y: buoy.y + buoy.r * 0.9)
+            let to = CGPoint(x: min(max(buoy.x, label.minX + 4), label.maxX - 4), y: label.minY - 1)
+            guard to.y - from.y > 4 else { continue }
+            wanted[id] = (from, to, 0.3 * labelOwner.alpha)
+        }
+        for (id, line) in leaders where wanted[id] == nil { line.removeFromParent(); leaders[id] = nil }
+        for (id, w) in wanted {
+            let line = leaders[id] ?? {
+                let l = SKSpriteNode(color: NSColor(red: 0.93, green: 0.95, blue: 0.96, alpha: 1), size: CGSize(width: 0.75, height: 1))
+                l.anchorPoint = CGPoint(x: 0.5, y: 0); l.zPosition = -0.5
+                thingLayer.addChild(l); leaders[id] = l
+                return l
+            }()
+            let dx = w.to.x - w.from.x, dy = w.to.y - w.from.y
+            line.position = CGPoint(x: w.from.x, y: -w.from.y)
+            line.size.height = hypot(dx, dy)
+            // The sprite grows along +y; world y runs down the screen, so (dx, dy) is (dx, -dy) in scene space.
+            line.zRotation = atan2(-dx, -dy)
+            line.alpha = w.alpha
+        }
+    }
+
+    /// A selected or hovered label can grow over its neighbours (the full title, the description underneath). Rather
+    /// than a box, the labels it covers step back so the two never read as one.
+    private func fadeCoveredTitles() {
+        let focused = nodes.values.filter { $0.titleExpanded && !$0.leaving && !$0.carried }
+        let rects = focused.map { ($0.id, $0.labelWorldRect().insetBy(dx: -4, dy: -2)) }
+        for node in nodes.values {
+            let label = node.labelWorldRect()
+            let covered = rects.contains { $0.0 != node.id && $0.1.intersects(label) }
+            node.fadeTitle(toward: covered ? 0.12 : 1)
+        }
+    }
+
+    /// The thunk of a buoy dropping into its cradle: the lower buoy ducks under the weight, the water splashes and
+    /// rings, and the clamp snaps shut with a flash.
+    private func stackLanded(top: ThingNode, lower: ThingNode, speed: CGFloat) {
+        let power = max(120, speed)
+        lower.vy += min(260, 70 + power * 0.3)
+        top.pulseKick = 1
+        splash(at: lower.x, power: min(420, power * 0.6))
+        ripple(at: lower.x, scale: 1.2)
+        waterSurface.impulse(atWorldX: lower.x, velocity: min(110, 30 + power * 0.12), radius: max(18, lower.r * 1.6))
+        rigs[lower.id]?.clamp(in: world, impact: power)
+        shake(1.4)
+        NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
     }
 
     override func keyDown(with event: NSEvent) {
@@ -1625,6 +1960,11 @@ final class SeaView: SKView {
             seenArrivals.remove(member.id)
             forgetFloater(member.id)
             if hoveredID == member.id { hoveredID = nil }
+        }
+        if let lower, let rig = rigs.removeValue(forKey: lower.id) {
+            // The cradle goes with the pair, bolted to the lower buoy.
+            rig.removeFromParent(); rig.position = .zero; rig.zRotation = 0; rig.zPosition = 0
+            lower.addChild(rig)
         }
         let carryBird = Bird()
         carryBird.size = lower == nil ? 1 : 1.55
@@ -1837,6 +2177,13 @@ final class SeaView: SKView {
             }
         }
 
+        if mode == .popup {
+            let reach = Self.popupTimedHeight(reach: reachOverride ?? Self.popupReachDays)
+            if reach != popupTimedH {
+                popupTimedH = reach; lastLayoutSize = .zero
+                if rulerGrab == nil { needsDeepRebuild = true }   // the seabed follows once the ruler is let go
+            }
+        }
         let things = model.things
         let lay = layoutIfNeeded(things, now: renderNow, liveNow: realNow, previewDays: previewDays, draft: model.draft)
         if needsDeepRebuild {
@@ -1956,7 +2303,7 @@ final class SeaView: SKView {
                 cachedSonarMatches.removeAll(keepingCapacity: true)
             } else {
                 var matches = Set<UUID>()
-                for item in things where item.title.localizedCaseInsensitiveContains(sonarQuery) || item.notes.localizedCaseInsensitiveContains(sonarQuery) {
+                for item in things where item.title.localizedCaseInsensitiveContains(sonarQuery) || item.notes.localizedCaseInsensitiveContains(sonarQuery) || model.description(item.id).localizedCaseInsensitiveContains(sonarQuery) {
                     matches.insert(item.id)
                 }
                 cachedSonarMatches = matches
@@ -1976,6 +2323,7 @@ final class SeaView: SKView {
             let r = radius(t, k: lay.k, up: up)
             let isSelected = model.selectedID == t.id
             if node.id != grabbedID, node.drifting { node.drifting = false; node.alpha = 1 }
+            node.titleTucked = node.id == grabbedID && node.kind == .task
             let grouped = grabbedID != nil && grab?.movingPair?.stack.members.contains(t.id) == true
             node.glowGold = grouped || (node.id == grabbedID && bird.state == .ready && bird.targetID == node.id)
             let isHovered = hoveredID == t.id
@@ -1988,10 +2336,15 @@ final class SeaView: SKView {
             let subText: String = (isSelected || refreshSub) ? subLabel(t, up: up, now: renderNow) : node.cachedSubText
             let depthNorm: CGFloat = lay.depthNorm[t.id] ?? 0
             node.apply(t, up: up, r: r, depthNorm: depthNorm, nightSky: currentMood.isNight,
-                       selected: isSelected, expanded: !model.captureOpen && (isSelected || isHovered),
+                       selected: isSelected, expanded: !model.captureOpen && (isSelected || isHovered) && t.id != grabbedID,
                        maxLabelWidth: maxW, visibleWidth: usableWidth,
-                       storm: storm, raining: raining, sub: subText, buoyTitle: lay.buoyTitles[t.id])
+                       storm: storm, raining: raining, sub: subText, buoyTitle: lay.buoyTitles[t.id],
+                       description: model.description(t.id))
             if node.carried { continue }
+            node.labelNudge = up ? lay.titleNudge[t.id] ?? 0 : 0
+            if let drop = lay.titleDrop[t.id], drop > 0, lay.stackOf[t.id] == nil {
+                node.placeBuoyTitle(top: BuoyLayout.titleTop(radius: r) + drop)
+            }
             let target = rest(t, x: lay.restX[t.id] ?? W / 2, r: r, now: renderNow, phase: node.phase, ideaSwim: lay.ideaSwim, cachedUp: up, cachedFathom: lay.fathom[t.id])
             if let birth = node.birth {
                 // Beat 1-2: the bay door opens and it squeezes out under the hull, tiny, then pops to full size.
@@ -2022,9 +2375,15 @@ final class SeaView: SKView {
             if node.id == grabbedID, var g = grab {
                 var p = CGPoint(x: worldPointer.x - g.offset.dx, y: worldPointer.y - g.offset.dy)
                 p.y = max(p.y, dragTop)                                    // the bird always stays in view
-                if node.kind == .task && g.attached {
+                let overCradle = node.kind == .task && g.movingPair == nil && hoverCandidate?.ok == true
+                if node.kind == .task && g.attached && !overCradle {
                     let lift = waterY - p.y
                     if lift > 0 { p.y = waterY - min(lift * 0.22, 14); if lift > detachLift { g.attached = false; grab = g; node.vy -= 260; splash(at: node.x, power: 260) } }
+                }
+                if overCradle, let target = hoverCandidate?.target, let lower = nodes[target] {
+                    // Held over a buoy that can take it: rise and hover just above the cradle, ready to drop.
+                    let seat = lower.y - BuoyLayout.lift(top: node.r, bottom: lower.r)
+                    p = CGPoint(x: lower.x + (p.x - lower.x) * 0.2, y: seat - 14 + CGFloat(sin(clock * 6)) * 1.5)
                 }
                 if node.kind == .idea && p.y < waterY + 12 && p.y > waterY - 24 {
                     // Gentle surface-tension resistance before an idea breaches into a task buoy
@@ -2225,8 +2584,10 @@ final class SeaView: SKView {
             node.cloud.alpha = cloudAlpha
         }
 
-        positionBuoyStacks(lay)
-        updateStackPreview()
+        positionBuoyStacks(lay, dt: CGFloat(dt))
+        fadeCoveredTitles()
+        drawLeaders(lay)
+        updateRuler(dt: dt)
         drawGhost(now: renderNow, layout: lay)
         if isSceneVisible {
             if !model.pendingSettles.isEmpty {

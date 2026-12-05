@@ -37,7 +37,7 @@ When you drag something to a new depth, Submarine finds the answer that would pu
 
 ## Buoy stacks
 
-Drag the body of one surfaced buoy over another and hold still until the preview ring fills. Release to make a pair. Both tasks must be undated or due on the same calendar day. Click either body or title to select its task. Drag the upper body to peel it off. Drag the lower body to move both.
+Lift one surfaced buoy over another. A steel cradle stands up on the lower buoy, the held buoy hovers over it, and a tag says "Let go to stack" (or why the two can't stack). Let go and the buoy drops into the cradle: the lower buoy ducks under the weight and the clamp snaps shut. The lower buoy's lantern comes off for the cradle and goes back on when the pair comes apart. Both tasks must be undated or due on the same calendar day. Click either body or title to select its task. Drag the upper body to peel it off. Drag the lower body to move both.
 
 Hold a pair in the sky until the larger bird lands, then release to settle both. One Undo restores the pair. A pair released beside the sea, below the surface, or over the submarine returns to its surface slot. Peel the upper buoy first to move, tow, or drift a single item, or use the inspector on the individual task.
 
@@ -65,6 +65,7 @@ Settled and drifted things are removed from the sea file. Undo is available for 
 ## The two windows
 
 - **The menu bar popup** is for getting things done. It shows the sky (where finishing happens), the surface, and the shallows, where the submarine patrols. The deep is out of sight until you scroll under. The surface pushes back first, and trackpad momentum can't throw you back up through it.
+  At rest the popup's water reaches the next 3 days. A faint depth ruler runs down its right edge, with ticks at 1 day, 3 days, 1 week, 2 weeks, 1 month and 3 months; its labels appear only when the pointer is near. Drag any point of the ruler to stretch the scale: pull up to fit more time in view, down to spread things apart. The brass knob marks the bottom of the resting view, and a span let go near a tick settles on it. The choice sticks, and Settings can reset it. Scrolling still dives; the scale changes only when you drag the ruler.
 While diving in either view, select a task to keep the headlamp trained on its buoy. Select another buoy to move the beam. Clear the selection or return to the surface to aim with the pointer again.
 
 - **The full window** is for seeing and organizing everything:

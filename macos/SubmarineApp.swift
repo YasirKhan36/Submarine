@@ -299,7 +299,7 @@ final class PopupPanel: NSPanel {
     }
 
     private func makePanel() -> PopupPanel {
-        let panel = PopupPanel(contentRect: CGRect(x: 0, y: 0, width: 360, height: 420),
+        let panel = PopupPanel(contentRect: CGRect(origin: .zero, size: SeaScene.popupSize),
                                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.level = .popUpMenu
         panel.isOpaque = false
@@ -315,7 +315,7 @@ final class PopupPanel: NSPanel {
             self.model.openCapture()
             return true
         }
-        panel.contentView = NSHostingView(rootView: PopupRoot(model: model))
+        panel.contentView = NSHostingView(rootView: PopupRoot(model: model, updates: updates))
         NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: panel, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }

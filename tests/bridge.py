@@ -54,6 +54,16 @@ def main(executable, root):
     assert rows["Tide synth"]["kind"] == "idea" and not rows["Tide synth"]["up"], rows
     print("PASS: drop_in places things from what the agent told it, and records who dropped them in")
 
+    text, err = call(executable, env, "drop_in", title="Dentist", description="bring the insurance card", notes="Front desk asked for the new card")
+    assert not err, text
+    text, err = call(executable, env, "get", thing="dentist")
+    assert "Description: bring the insurance card" in text and "Details:\nFront desk" in text, text
+    text, err = call(executable, env, "tell", thing="dentist", description="")
+    text, err = call(executable, env, "get", thing="dentist")
+    assert "Description:" not in text, text
+    call(executable, env, "let_drift", thing="dentist")
+    print("PASS: agents set, read and clear the one-line description separately from details")
+
     for kind in ("creature", "idea"):
         call(executable, env, "drop_in", title=f"Dated {kind}", kind=kind, due="in 3w")
         call(executable, env, "drop_in", title=f"Floating {kind}", kind=kind)

@@ -173,6 +173,8 @@ struct SkyMood: Equatable {
 
     static let buoySurface: SKTexture = makeBuoyTexture(surface: true)
     static let buoyDeep: SKTexture = makeBuoyTexture(surface: false)
+    /// The lower buoy of a stack: the lantern comes off so the steel cradle can bolt to its deck.
+    static let buoySurfaceDeck: SKTexture = makeBuoyTexture(surface: true, lantern: false)
     static let buoyKeel: SKTexture = makeBuoyKeelTexture()
 
     // 4 bespoke bioluminescent creature species (0: Sea Angel, 1: Comb Jelly, 2: Ribbon Medusa, 3: Glass Nautilus)
@@ -222,7 +224,7 @@ struct SkyMood: Equatable {
 
     // MARK: Tapered Maritime Spar/Bell Buoy (outline-free enameled seamark + brass lattice lantern)
 
-    private static func makeBuoyTexture(surface: Bool) -> SKTexture {
+    private static func makeBuoyTexture(surface: Bool, lantern: Bool = true) -> SKTexture {
         image(CGSize(width: 104, height: 132), scale: 2) { ctx, _ in
             let cx: CGFloat = 52, cy: CGFloat = 54, R: CGFloat = 36
 
@@ -257,6 +259,7 @@ struct SkyMood: Equatable {
             ctx.restoreGState()
 
             // 2. Top brass lattice beacon cage & Fresnel lantern (crown of the buoy)
+            if lantern {
             ctx.saveGState()
             let baseY = cy + R * 0.96
             // Brass deck flange collar
@@ -308,6 +311,7 @@ struct SkyMood: Equatable {
             ctx.setLineWidth(1.5)
             ctx.move(to: CGPoint(x: cx, y: towerTop + 11.2)); ctx.addLine(to: CGPoint(x: cx, y: towerTop + 16.5)); ctx.strokePath()
             ctx.restoreGState()
+            }
 
             // 3. Main enameled hull fill & painterly lighting (NO thick cartoon ink outline!)
             ctx.saveGState()

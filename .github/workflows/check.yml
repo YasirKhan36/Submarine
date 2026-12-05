@@ -34,3 +34,16 @@ jobs:
       - name: Signed feed and archive fixtures
         if: matrix.runner == 'macos-15'
         run: python3 tests/package.py --sparkle-fixtures-only
+      - name: Sea scene and floater pacing
+        if: matrix.runner == 'macos-15'
+        run: |
+          mkdir -p .build
+          sed 's/^@main struct SubmarineMain/struct SubmarineMain/' macos/SubmarineApp.swift > .build/TestSubmarineApp.swift
+          app_sources=()
+          for source in macos/*.swift; do
+            if [[ "$source" != macos/SubmarineApp.swift ]]; then app_sources+=("$source"); fi
+          done
+          xcrun swiftc -swift-version 5 -parse-as-library "${app_sources[@]}" .build/TestSubmarineApp.swift tests/floaters.swift -o .build/floaters-test
+          .build/floaters-test
+          xcrun swiftc -swift-version 5 -parse-as-library "${app_sources[@]}" .build/TestSubmarineApp.swift tests/buoys.swift -o .build/buoys-test
+          .build/buoys-test
