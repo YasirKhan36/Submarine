@@ -9,6 +9,12 @@ import SpriteKit
 
 final class SeaView: SKView {
     private var hoverArea: NSTrackingArea?
+    override var isPaused: Bool { didSet { if isPaused { (scene as? SeaScene)?.cancelPendingSoundEffects() } } }
+    override var isHidden: Bool { didSet { if isHidden { (scene as? SeaScene)?.cancelPendingSoundEffects() } } }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { (scene as? SeaScene)?.cancelPendingSoundEffects() }
+    }
     override func scrollWheel(with event: NSEvent) { (scene as? SeaScene)?.scroll(event) }
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -940,6 +946,12 @@ final class SeaView: SKView {
     private var camY: CGFloat = 0, camV: CGFloat = 0, press: CGFloat = 0
     private var depthMode = Depth.above
     private var camAnim: (from: CGFloat, to: CGFloat, start: TimeInterval, duration: TimeInterval, plunge: Bool)?
+    private var breachCueGeneration = 0
+    private var fallingWithCue: Set<UUID> = []
+    func cancelPendingSoundEffects() {
+        breachCueGeneration += 1
+        fallingWithCue.removeAll()
+    }
     private var lastWheel: TimeInterval = 0
     private var gestureMayBreach = false
     private var ceilingSince: TimeInterval = 0
@@ -1013,13 +1025,20 @@ final class SeaView: SKView {
         waterSurface.heave(power: 135)
         splash(at: W / 2, power: 520); shake(7); bubbles(at: CGPoint(x: W / 2, y: waterY + 40), count: 38, spread: 280)
     }
-    private func breach() {
+    private func breach(playCue: Bool = true) {
         camAnim = (camY, 0, clock, 0.5, false); press = 0; depthMode = .above; shake(4)
         bubbles(at: CGPoint(x: W / 2, y: waterY + 20), count: 18, spread: 240)
+        breachCueGeneration += 1
+        let cueGeneration = breachCueGeneration
+        let started = ProcessInfo.processInfo.systemUptime
         run(.sequence([.wait(forDuration: 0.38), .run { [weak self] in
             guard let self else { return }
             self.waterSurface.heave(power: -115)
             self.splash(at: self.W / 2, power: 300)
+            if playCue && self.breachCueGeneration == cueGeneration && self.isSceneVisible
+                && ProcessInfo.processInfo.systemUptime - started < 0.8 {
+                SoundEffects.shared.play(.emerge)
+            }
         }]))
     }
 
@@ -1328,19 +1347,23 @@ final class SeaView: SKView {
             splash(at: node.x, power: 340)
             return
         }
-        if y < waterY - 10 && detached { node.falling = true; return }
+        if y < waterY - 10 && detached {
+            fallingWithCue.insert(node.id)
+            node.falling = true
+            return
+        }
         // Where it started plus the pointer's travel (camera scrolling included): the same depth the dial showed.
         // Past a deadline's cap the pointer may go further than the node; Sea.place clamps that to "on the day".
         // It lands where you see it: `startNodeY` is where it was drawn (a floater's drift included), not its stored rest.
         let dropY = g.map { max(dragTop, $0.startNodeY + pointerDy) } ?? y
         if dropY > waterY + 22 && y > waterY + 22 && !(node.kind == .idea && dropY < mindsY + 18) {
             let f = fathom(atDeepY: dropY)
-            model.update(node.id) { Sea.place(&$0, atFathom: f) }
+            model.moveWithSurfaceCue(node.id) { Sea.place(&$0, atFathom: f) }
             if f >= 0.9 { siltPuff(at: CGPoint(x: node.x, y: node.y)) }
             else { bubbles(at: CGPoint(x: node.x, y: node.y), count: 5, spread: 14) }
             return
         }
-        model.update(node.id) { if !Sea.isUp($0) { Sea.surface(&$0) } }
+        model.moveWithSurfaceCue(node.id) { if !Sea.isUp($0) { Sea.surface(&$0) } }
     }
 
     private func letDrift(_ node: ThingNode) {
@@ -1591,7 +1614,7 @@ final class SeaView: SKView {
             subHomed = true
             publishHatch()
         }
-        if model.captureOpen && mode == .popup && depthMode == .under && camAnim == nil { breach() }
+        if model.captureOpen && mode == .popup && depthMode == .under && camAnim == nil { breach(playCue: false) }
         if let script = ScrollScript.shared { script.tick(scene: self, clock: clock) }
         updateCamera(dt)
         let targetStorm = CGFloat(lay.storm.values.max() ?? 0)
@@ -1814,7 +1837,8 @@ final class SeaView: SKView {
                 if node.y >= waveY(node.x, clock) - r * 0.18 && node.vy > 0 {
                     node.falling = false; splash(at: node.x, power: min(420, node.vy)); node.vy *= 0.25
                     // Always evaluate landing persistence against real time, never Tide Scrub preview state!
-                    if !realUp { model.update(t.id) { Sea.surface(&$0) } }
+                    let cueIsCurrent = fallingWithCue.remove(t.id) != nil && isSceneVisible
+                    if !realUp { model.moveWithSurfaceCue(t.id, playCue: cueIsCurrent) { Sea.surface(&$0) } }
                 }
             } else if node.traveling {
                 // Beat 4: the journey. Hauled items rocket smoothly up; buoys race up or sway down; blooms swim in pulses.
@@ -2142,6 +2166,7 @@ final class SeaView: SKView {
         let ids = Set(things.map(\.id))
         for (id, node) in nodes where !ids.contains(id) && !node.leaving {
             node.cloud.removeFromParent(); node.removeFromParent(); nodes[id] = nil
+            fallingWithCue.remove(id)
             forgetFloater(id)
             seenArrivals.remove(id)
             if hoveredID == id { hoveredID = nil }
@@ -2258,7 +2283,7 @@ final class SeaView: SKView {
             if pointer.y > H - dockHeight - 30 {
                 if depthMode == .above { press += 900 * dt; if press > plungeAt { plunge(playCue: false) } } else { camV += 900 * dt }
             } else if pointer.y < 44 && depthMode == .under {
-                if camY <= camTopUnder + 2 { press += 900 * dt; if press > breachAt { breach() } } else { camV -= 900 * dt }
+                if camY <= camTopUnder + 2 { press += 900 * dt; if press > breachAt { breach(playCue: false) } } else { camV -= 900 * dt }
             }
         }
         if let anim = camAnim {

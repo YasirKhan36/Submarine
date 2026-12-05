@@ -63,19 +63,19 @@ Settled and drifted things are removed from the sea file. Undo is available for 
 
 ## Interaction sound
 
-Sound effects are off by default. The welcome and Settings switches share one preference. Enabling it plays the capture cue as a sample. The sea's sounds reinforce the movement or material people can already see. Short differences in texture and pitch give each action a character at similar listening levels. [The SonicFinder](https://researchportal.northumbria.ac.uk/en/publications/the-sonicfinder-an-interface-that-uses-auditory-icons/), [Guidelines for the Creation of Earcons](https://www.dcs.gla.ac.uk/~stephen/earcon_guidelines.shtml)
+Sound effects are off by default. Welcome and Settings share one preference. Enabling it plays the capture cue as a sample. Both directions of an action share a sound family. Pitch, brightness, and decay distinguish the directions while keeping their levels close. The sound follows the visible or saved outcome. [The SonicFinder](https://researchportal.northumbria.ac.uk/en/publications/the-sonicfinder-an-interface-that-uses-auditory-icons/), [Guidelines for the Creation of Earcons](https://www.dcs.gla.ac.uk/~stephen/earcon_guidelines.shtml), [Experiments on sonification mappings](https://sonify.psych.gatech.edu/publications/pdfs/2002JEPA-Walker.pdf)
 
-| Moment | Cue | When it plays |
+| Interaction | Sound | When it plays |
 |---|---|---|
-| Capture | Rounded water drop, 146 ms | The hatch has saved the task or creature. |
-| Settle | Air and a warm wooden resonance, 244 ms | The task has left the sea after a successful save, whether settled with the button or the bird. |
-| Bring a creature or task up | Rising water resonance, 224 ms | A haul to the submarine or the transformation from creature to task has saved. |
-| Dive | Muffled displacement, 292 ms | A scroll pushes the submarine through the surface. |
-| Sonar | Rounded ping with a damped echo, 310 ms | A manual sweep starts. Repeated pings are spaced at least 750 ms apart. |
+| Dive and come back up | A muffled rush down and an airy release up | A deliberate gesture crosses the waterline in the menu bar sea. |
+| Sink and float | Falling and rising water resonances | A drag, haul, Float or Sink control, or buoyancy gesture moves an item across the surface and saves. Making a creature into a task uses the rising cue. |
+| Settle, let drift, and bring back | A warm release for settling, a receding wash for drifting, and a returning resonance for undo or restore | The item enters or leaves Recently Settled after a successful save. |
+| Capture | Rounded water drop | The hatch has saved a task or creature. |
+| Sonar | Rounded ping with a damped echo | A manual sweep starts. Repeated pings are spaced at least 750 ms apart. |
 
-Typing, ordinary scrolling, drag motion and its edge scrolling, letting things drift, scheduled surfacing, and arrivals from outside the app are silent. When cues coincide, a saved action can fade out a navigation sound so its feedback lands on time. Turning the preference off stops any cue in progress.
+Typing, ordinary scrolling, movement during a drag, automatic camera moves, scheduled surfacing, and arrivals from outside the app are silent. A committed action can fade out a navigation sound. A quick reversal can interrupt the prior cue, so the feedback follows the new direction. Turning the preference off stops any cue in progress.
 
-A listening study should compare sound on and off over repeated sessions, with capture and settling at their normal frequency. Listen through both laptop speakers and headphones. Look for reassurance after capture, a sense of release after settling, and the point at which either becomes distracting. Include a quick sonar-to-settle sequence, a long quiet stretch, and a session with VoiceOver. Every action should remain understandable by its on-screen feedback. [Apple accessibility guidance](https://developer.apple.com/design/human-interface-guidelines/accessibility)
+A listening study should compare sound on and off over repeated sessions, with capture and settling at their normal frequency. Listen through both laptop speakers and headphones. Look for reassurance after capture, a sense of release after settling, and whether a return cue feels like the same action going the other way. Include quick reversals, a long quiet stretch, and a session with VoiceOver. Every action should remain understandable by its on-screen feedback. [Apple accessibility guidance](https://developer.apple.com/design/human-interface-guidelines/accessibility)
 
 To adjust the palette, run `python3 macos/scripts/generate-sounds.py`. The script uses the Python standard library. The app bundles the resulting WAV files.
 

@@ -4,14 +4,19 @@ import Foundation
 
 @MainActor final class SoundEffects: ObservableObject {
     enum Cue: String {
-        case drop, settle, lift, dive, sonar
+        case drop, settle, drift, restore, lift, sink, dive, emerge, sonar
 
         var priority: Int {
             switch self {
-            case .dive, .sonar: return 0
-            case .drop: return 1
-            case .settle, .lift: return 2
+            case .sonar: return 0
+            case .dive, .emerge: return 1
+            case .drop: return 2
+            case .settle, .drift, .restore, .lift, .sink: return 3
             }
+        }
+
+        func canReplace(_ playing: Cue) -> Bool {
+            self != playing && priority >= playing.priority
         }
     }
 
@@ -45,11 +50,11 @@ import Foundation
         let now = ProcessInfo.processInfo.systemUptime
         guard cue != .sonar || now - lastSonarTime >= 0.75 else { return }
         let playing = current.flatMap { $0.player.isPlaying ? $0 : nil }
-        guard playing.map({ cue.priority > $0.cue.priority }) ?? true,
+        guard playing.map({ cue.canReplace($0.cue) }) ?? true,
               let url = Bundle.main.url(forResource: cue.rawValue, withExtension: "wav", subdirectory: "Sounds"),
               let next = try? AVAudioPlayer(contentsOf: url), next.play() else { return }
 
-        // A saved action can take over from an exploratory cue. Fade the tail without delaying the action.
+        // Give a more important action or a reversal immediate feedback with a short fade.
         if let playing {
             fadingPlayer?.stop()
             playing.player.setVolume(0, fadeDuration: 0.025)

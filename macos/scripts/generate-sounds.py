@@ -49,6 +49,16 @@ def dive(time, noise):
     )
 
 
+def emerge(time, noise):
+    # The same low watery palette as a dive, but rising toward the surface.
+    return (
+        1.50 * noise * fade(time, 0.270, 0.042, 0.158)
+        + 0.56 * bubble(time, 0.025, 0.205, 137, 320)
+        + 0.21 * bubble(time, 0.060, 0.150, 215, 465)
+        + 0.12 * bubble(time, 0.105, 0.125, 285, 545)
+    )
+
+
 def wooden_release(time):
     if time < 0:
         return 0.0
@@ -70,6 +80,33 @@ def lift(time, noise):
         0.46 * noise * fade(time, 0.174, 0.026, 0.092)
         + 0.74 * bubble(time, 0.016, 0.198, 260, 533)
         + 0.23 * bubble(time, 0.077, 0.143, 508, 670)
+    )
+
+
+def sink(time, noise):
+    # Lift's two resonances travel downward, with a similarly brief water rush.
+    return (
+        0.46 * noise * fade(time, 0.174, 0.032, 0.092)
+        + 0.74 * bubble(time, 0.016, 0.198, 533, 260)
+        + 0.23 * bubble(time, 0.077, 0.143, 670, 508)
+    )
+
+
+def restore(time, noise):
+    # A small rising wooden note and breath return the settled or drifting item.
+    return (
+        0.52 * noise * fade(time, 0.170, 0.034, 0.105)
+        + 0.72 * bubble(time, 0.022, 0.188, 260, 367)
+        + 0.17 * bubble(time, 0.075, 0.130, 410, 603)
+    )
+
+
+def drift(time, noise):
+    # The return cue's lower, falling counterpart leaves without a hard impact.
+    return (
+        0.48 * noise * fade(time, 0.185, 0.040, 0.120)
+        + 0.58 * bubble(time, 0.020, 0.195, 367, 230)
+        + 0.13 * bubble(time, 0.070, 0.135, 603, 380)
     )
 
 
@@ -118,3 +155,7 @@ if __name__ == "__main__":
     render(lift, 0.224, -22.0, (320, 1730))
     render(dive, 0.292, -23.0, (150, 1130))
     render(sonar, 0.310, -24.0, (150, 1130))
+    render(emerge, 0.274, -23.0, (150, 1130))
+    render(sink, 0.224, -22.0, (320, 1730))
+    render(restore, 0.214, -22.0, (520, 2140))
+    render(drift, 0.219, -23.0, (520, 2140))

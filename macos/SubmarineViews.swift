@@ -257,6 +257,36 @@ import SwiftUI
         return saved && changed
     }
 
+    func setSurfaced(_ up: Bool, for id: UUID) {
+        moveWithSurfaceCue(id) { thing in
+            if up {
+                Sea.surface(&thing)
+            } else if Sea.canSink(thing) {
+                Sea.letSink(&thing)
+            }
+        }
+    }
+
+    /// Compare the two states inside the locked update, where another writer's changes are visible.
+    func moveWithSurfaceCue(_ id: UUID, playCue: Bool = true, change: (inout Thing) -> Void) {
+        let now = Date()
+        var cue: SoundEffects.Cue?
+        let saved = update(id) { thing in
+            let wasUp = Sea.isUp(thing, now: now)
+            change(&thing)
+            let up = Sea.isUp(thing, now: now)
+            cue = up == wasUp ? nil : (up ? .lift : .sink)
+        }
+        if saved, playCue, let cue { SoundEffects.shared.play(cue) }
+    }
+
+    func finishBuoyancyEdit(_ id: UUID, wasUp: Bool) {
+        flushPendingWrites()
+        guard problem == nil, let thing = things.first(where: { $0.id == id }) else { return }
+        let up = Sea.isUp(thing)
+        if up != wasUp { SoundEffects.shared.play(up ? .lift : .sink) }
+    }
+
     /// Update in-memory state immediately for typing/fader dragging, debouncing the disk write.
     func updateDebounced(_ id: UUID, _ change: (inout Thing) -> Void) {
         guard let idx = things.firstIndex(where: { $0.id == id }) else { return }
@@ -277,9 +307,11 @@ import SwiftUI
         guard apply({ removed = $0.remove(id, how: how) }), let thing = removed else { return }
         lastGone = LastGone(thing: thing, how: how)
         if selectedID == id { selectedID = nil }
+        // A delayed removal can finish after the popup has closed.
+        if popupVisible || windowVisible {
+            SoundEffects.shared.play(how == .settled ? .settle : .drift)
+        }
         if how == .settled {
-            // A delayed settle can finish after the popup has closed.
-            if popupVisible || (windowVisible && NSApp.isActive) { SoundEffects.shared.play(.settle) }
             NotificationCenter.default.post(name: Tips.didSettle, object: nil)
         }
         clearGone?.cancel()
@@ -290,14 +322,27 @@ import SwiftUI
 
     func undo() {
         guard let last = lastGone else { return }
-        lastGone = nil
         restore(last.thing.id)
     }
 
     /// From Recently settled: it comes back on the surface, released by the submarine.
     func restore(_ id: UUID) {
-        arrivals[id] = Arrival(external: false)
-        apply { $0.restore(id) }
+        let previousArrival = arrivals[id]
+        var restored = false
+        let saved = apply { file in
+            restored = file.restore(id) != nil
+            if restored { arrivals[id] = Arrival(external: false) }
+        }
+        guard saved && restored else {
+            if restored { arrivals[id] = previousArrival }
+            return
+        }
+        if lastGone?.thing.id == id {
+            lastGone = nil
+            clearGone?.cancel()
+            clearGone = nil
+        }
+        SoundEffects.shared.play(.restore)
     }
 
     func deleteForever(_ id: UUID) { apply { $0.deleteForever(id) } }
@@ -579,6 +624,7 @@ struct BuoyancyFader: View {
     var hasDeadline: Bool = false
     /// Ideas get one more step just above the Still Deep: the Floater band.
     var showFloater: Bool = false
+    var onPlacementEnded: ((Bool) -> Void)? = nil
     private let waterShare: CGFloat = 0.80
     @State private var dragBand: Int? = nil
     /// For a creature with no date, the deep end of the track is two real sections you can aim at: the Still Deep,
@@ -601,6 +647,7 @@ struct BuoyancyFader: View {
     }
     @State private var dragOnSurface: Bool? = nil
     @State private var dragInStill: Bool? = nil
+    @State private var startedOnSurface: Bool? = nil
 
     var body: some View {
         GeometryReader { geo in
@@ -704,6 +751,9 @@ struct BuoyancyFader: View {
                 DragGesture(minimumDistance: 0)
                     .onChanged { v in
                         let prevUp = dragOnSurface ?? surfaced
+                        if onPlacementEnded != nil && startedOnSurface == nil {
+                            startedOnSurface = prevUp
+                        }
                         let up = !allowSink || v.location.x > water + 3
                         dragOnSurface = up
                         if up != prevUp {
@@ -733,7 +783,13 @@ struct BuoyancyFader: View {
                             dragBand = nil
                         }
                     }
-                    .onEnded { _ in dragOnSurface = nil; dragInStill = nil; dragBand = nil }
+                    .onEnded { _ in
+                        if let startedOnSurface { onPlacementEnded?(startedOnSurface) }
+                        startedOnSurface = nil
+                        dragOnSurface = nil
+                        dragInStill = nil
+                        dragBand = nil
+                    }
             )
             .animation(.spring(response: 0.22, dampingFraction: 0.74), value: surfaced)
             .animation(.spring(response: 0.22, dampingFraction: 0.74), value: sections)
@@ -1826,9 +1882,7 @@ struct DiveSpec: View {
     private func spec(_ t: Thing) -> some View {
         let up = Sea.isUp(t)
         let canSink = Sea.canSink(t)
-        let positionAction: (() -> Void)? = !up
-            ? { model.update(t.id) { Sea.surface(&$0) } }
-            : (canSink ? { model.update(t.id) { Sea.letSink(&$0) } } : nil)
+        let canMove = !up || canSink
         return GeometryReader { geo in
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
@@ -1868,7 +1922,7 @@ struct DiveSpec: View {
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.85)
                             Spacer(minLength: 4)
-                            if positionAction != nil {
+                            if canMove {
                                 Text(up ? "Sink" : "Float")
                                     .font(Ink.rounded(10.5, .semibold))
                                     .foregroundStyle(up ? Ink.teal : Ink.brass)
@@ -1877,8 +1931,8 @@ struct DiveSpec: View {
                         .padding(.horizontal, 10).padding(.vertical, 8)
                         .background(Ink.card, in: RoundedRectangle(cornerRadius: 8))
                         .overlay(RoundedRectangle(cornerRadius: 8).stroke(Ink.hairline))
-                        if let action = positionAction {
-                            Button(action: action) { strip }
+                        if canMove {
+                            Button { model.setSurfaced(!up, for: t.id) } label: { strip }
                                 .buttonStyle(.plain)
                                 .hint(stateExplanation(t, up: up, canSink: canSink))
                         } else {
@@ -1906,7 +1960,8 @@ struct DiveSpec: View {
                                       width: 248,
                                       allowSink: canSink,
                                       hasDeadline: t.due != nil,
-                                      showFloater: t.kind == .idea)
+                                      showFloater: t.kind == .idea,
+                                      onPlacementEnded: { model.finishBuoyancyEdit(t.id, wasUp: $0) })
                     }
                     deadlineRow(t)
                     Rectangle().fill(Ink.hairline).frame(height: 1)
@@ -1921,7 +1976,11 @@ struct DiveSpec: View {
                             Button { model.requestSettle(t.id) } label: { Label("Settle", systemImage: "bird") }.buttonStyle(BevelButtonStyle(tint: Ink.brass))
                                 .hint("Done! A bird carries it away.")
                         } else {
-                            Button { model.update(t.id) { $0.kind = .task; Sea.surface(&$0) } } label: { Label("Make task", systemImage: "arrow.up") }.buttonStyle(BevelButtonStyle(tint: Ink.teal))
+                            Button {
+                                if model.update(t.id, { $0.kind = .task; Sea.surface(&$0) }) {
+                                    SoundEffects.shared.play(.lift)
+                                }
+                            } label: { Label("Make task", systemImage: "arrow.up") }.buttonStyle(BevelButtonStyle(tint: Ink.teal))
                                 .hint("Turn this idea into a task.")
                         }
                         Button { model.requestDrift(t.id) } label: { Text("Let drift") }.buttonStyle(BevelButtonStyle(tint: Ink.ivory.opacity(0.88)))
