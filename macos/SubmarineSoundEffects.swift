@@ -23,6 +23,16 @@ import Foundation
             }
         }
 
+        func volume(forTake take: Int) -> Float {
+            let gainDB: Double
+            switch (self, take) {
+            case (.drop, 1), (.dive, 1): gainDB = -4
+            case (.drop, 2): gainDB = -2
+            default: gainDB = -3
+            }
+            return Float(pow(10, gainDB / 20))
+        }
+
         var repeatDelay: TimeInterval {
             switch self {
             case .drop: return 0.55
@@ -91,7 +101,7 @@ import Foundation
         guard playing.map({ cue.canReplace($0.cue) }) ?? true,
               let url = Bundle.main.url(forResource: name, withExtension: "wav", subdirectory: "Sounds"),
               let next = try? AVAudioPlayer(contentsOf: url) else { return }
-        next.volume = 0.708 // -3 dB across the sound effects mix.
+        next.volume = cue.volume(forTake: take)
         guard next.play() else { return }
 
         // Give a more important action or a reversal immediate feedback with a short fade.
