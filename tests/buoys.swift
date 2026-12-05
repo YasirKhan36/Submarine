@@ -9,6 +9,7 @@ import SpriteKit
         try failedDescriptionRetry(root.appendingPathComponent("retry"))
         try arrivals(root.appendingPathComponent("arrivals"))
         try scene(root.appendingPathComponent("scene"))
+        try denseScene(root.appendingPathComponent("dense"))
         try headlamp(root.appendingPathComponent("headlamp-popup"), mode: .popup)
         try headlamp(root.appendingPathComponent("headlamp-chart"), mode: .chart)
         reach()
@@ -301,23 +302,30 @@ import SpriteKit
         func click(_ point: CGPoint) { send(.leftMouseDown, at: point); send(.leftMouseUp, at: point) }
 
         advance(90)
+        precondition(tops.map { buoy($0).restTitleLines.count }.contains(3), "Sparse titles should use three lines")
         let hatch = find(SubmarineNode.self, in: ocean) { _ in true }!.hatchWorld
         var titleRects: [CGRect] = []
         for (top, bottom) in zip(tops, bottoms) {
             let upper = buoy(top), lower = buoy(bottom)
             let topTitle = upper.labelWorldRect(), bottomTitle = lower.labelWorldRect()
             precondition(seated(upper, on: lower))
-            precondition(topTitle.maxY < bottomTitle.minY && bottomTitle.maxY + 16 < hatch.y)
-            precondition(topTitle.height > 12 && bottomTitle.height > 12)
-            titleRects += [topTitle, bottomTitle]
-            for (thing, point) in [(top, center(upper)), (bottom, center(lower)),
-                                  (top, CGPoint(x: topTitle.midX, y: topTitle.midY)),
-                                  (bottom, CGPoint(x: bottomTitle.midX, y: bottomTitle.midY))] {
-                click(point)
-                precondition(model.selectedID == thing.id, "Wrong buoy selected at \(point)")
+            if upper.titleVisible && lower.titleVisible {
+                precondition(topTitle.maxY < bottomTitle.minY && bottomTitle.maxY + 16 < hatch.y)
+                precondition(topTitle.height > 12 && bottomTitle.height > 12)
+            }
+            for (thing, node) in [(top, upper), (bottom, lower)] {
+                click(center(node))
+                precondition(model.selectedID == thing.id, "Wrong buoy selected")
+                if node.titleVisible {
+                    let rect = node.labelWorldRect()
+                    titleRects.append(rect)
+                    click(CGPoint(x: rect.midX, y: rect.midY))
+                    precondition(model.selectedID == thing.id, "Wrong title selected")
+                }
             }
         }
-        titleRects += [buoy(loneA).labelWorldRect(), buoy(loneB).labelWorldRect()]
+        for node in [buoy(loneA), buoy(loneB)] where node.titleVisible { titleRects.append(node.labelWorldRect()) }
+        precondition(titleRects.count >= 2, "No useful titles visible")
         for (index, rect) in titleRects.enumerated() {
             precondition(rect.minX >= 6 && rect.maxX <= SeaScene.popupSize.width - 12, "\(rect) leaves the sea")
             precondition(!titleRects.dropFirst(index + 1).contains(where: { rect.intersects($0) }), "\(index) \(rect) overlaps \(titleRects.dropFirst(index + 1).filter { rect.intersects($0) })")
@@ -331,6 +339,9 @@ import SpriteKit
         let font = ThingNode.titleFont(scale: 1)
         let wrapped = BuoyTitle("Read a tide map", width: 50, font: font, maxLines: 2)
         precondition(wrapped.lines == ["Read a", "tide map"])
+        let crowded = BuoyLayout.row(wants: Array(repeating: 120, count: 24), left: 24, width: 352, cap: 130, gap: 6)
+        precondition(crowded.count == 24 && zip(crowded, crowded.dropFirst()).allSatisfy { pair in pair.0.x < pair.1.x })
+        precondition(crowded.first!.x >= 24 && crowded.last!.x <= 376)
         let denseSlot = BuoyLayout.row(wants: Array(repeating: 120, count: 6), left: 8, width: 334, cap: 130, gap: 6)[0]
         let wholeWords = BuoyTitle("Collect reference photographs", width: floor(denseSlot.width - 2), font: font, maxLines: 2)
         precondition(wholeWords.lines[0] == "Collect" && wholeWords.lines[1].hasPrefix("refer"), "\(wholeWords.lines)")
@@ -486,6 +497,50 @@ import SpriteKit
         print("PASS: sliding past leaves singles, dropping onto a buoy is caught in a cradle, top peels, bottom moves both, conflicting settle cancels, group Undo, ordinary tow and settle/Undo")
     }
 
+    @MainActor static func denseScene(_ root: URL) throws {
+        let store = Store(url: root.appendingPathComponent("sea.json"))
+        let tasks = (0..<24).map { task("Task \($0) prepare a detailed report for the meeting") }
+        for item in tasks { try store.transact { $0.add(item) } }
+        let model = SeaModel(store: store), size = SeaScene.popupSize
+        let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -5000, y: -5000), size: size), styleMask: .borderless, backing: .buffered, defer: false)
+        window.alphaValue = 0
+        let view = SeaView(frame: CGRect(origin: .zero, size: size))
+        window.contentView = view; window.orderFront(nil)
+        defer { window.orderOut(nil) }
+        let ocean = SeaScene(mode: .popup, model: model, size: size)
+        view.presentScene(ocean)
+        var now: TimeInterval = 1
+        func advance(_ frames: Int) { for _ in 0..<frames { now += 1 / 60; ocean.update(now) } }
+        func descendants(_ n: SKNode) -> [SKNode] { [n] + n.children.flatMap(descendants) }
+        advance(120)
+        let nodes = descendants(ocean).compactMap { $0 as? ThingNode }.filter { item in tasks.contains { $0.id == item.id } }
+        precondition(nodes.count == 24 && nodes.allSatisfy { abs($0.r - nodes[0].r) < 0.01 })
+        let centers = nodes.map(\.x).sorted()
+        precondition(centers[0] > 6 && centers[23] < size.width - 12)
+        precondition(zip(centers, centers.dropFirst()).allSatisfy { $1 - $0 > 1 }, "Buoy centers must stay distinct")
+        precondition(nodes.allSatisfy { $0.restTitleLines.count <= 2 })
+        let visible = nodes.filter(\.titleVisible).map { $0.labelWorldRect() }
+        precondition(!visible.isEmpty && visible.count < 24)
+        let hatch = descendants(ocean).compactMap { $0 as? SubmarineNode }.first!.hatchWorld
+        for (i, rect) in visible.enumerated() {
+            precondition(rect.minX >= 6 && rect.maxX <= size.width - 12 && rect.maxY + 16 < hatch.y)
+            precondition(!visible.dropFirst(i + 1).contains { rect.intersects($0) }, "Dense visible titles overlap")
+        }
+        let ruler = descendants(ocean).compactMap { $0 as? DepthRuler }.first!
+        precondition(!ruler.isHidden && ruler.knobWorldY < size.height - 5, "Ruler knob must remain visible")
+        var draft = task("Short")
+        model.openCapture(.popup)
+        model.draft = draft
+        advance(2)
+        let ghost = descendants(ocean).compactMap { $0 as? ThingNode }.first { $0.id == draft.id }!
+        precondition(ghost.restTitleLines == ["Short"])
+        draft.title = "A longer draft title which changes its footprint substantially"
+        model.draft = draft
+        advance(2)
+        precondition(ghost.restTitleLines != ["Short"] && ghost.restTitleLines.count <= 2)
+        print("PASS: 24 live buoys, visible label rectangles, hatch and ruler clearance, and refreshed draft")
+    }
+
     @MainActor static func headlamp(_ root: URL, mode: SeaScene.Mode) throws {
         let store = Store(url: root.appendingPathComponent("sea.json"))
         var first = task("Check the weather station", due: Date() + 86_400 * 12, pinned: false)
@@ -542,12 +597,23 @@ import SpriteKit
         verifiesTarget(first)
         let ship = descendents(ocean).compactMap { $0 as? SubmarineNode }.first!
         let target = ocean.headlampAim.point!, origin = ship.bowLensWorld
+        precondition((target.x - origin.x) * (ship.x < target.x ? 1 : -1) > 0, "Buoy must be beyond the lens")
         let expected = atan2(target.y - origin.y, target.x - origin.x)
         let error = ship.beamWorldAngle - expected
         precondition(abs(atan2(sin(error), cos(error))) < 0.35, "Beam failed to turn toward the buoy")
 
         model.selectedID = second.id
         verifiesTarget(second)
+        for _ in 0..<180 {
+            advance(1)
+            precondition(cos(ship.beamWorldAngle) * ship.facingSign > 0, "The beam must stay forward while turning")
+        }
+        let secondTarget = ocean.headlampAim.point!
+        let secondLens = ship.bowLensWorld
+        let secondError = ship.beamWorldAngle - atan2(secondTarget.y - secondLens.y, secondTarget.x - secondLens.x)
+        precondition((secondTarget.x - secondLens.x) * ship.facingSign > 0
+                     && abs(atan2(sin(secondError), cos(secondError))) < 0.35,
+                     "Beam failed to acquire the newly selected buoy")
         model.selectedID = creature.id
         precondition(!ocean.headlampAim.followsBuoy)
         model.selectedID = nil

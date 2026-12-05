@@ -3,8 +3,8 @@ import CoreText
 import SpriteKit
 
 struct BuoyTitle: Equatable {
-    /// At rest a surface title wraps to two lines at whole words; clicking or hovering shows the whole title.
-    static let maxLines = 2
+    /// At rest a surface title wraps to up to three lines at whole words; clicking or hovering shows the whole title.
+    static let maxLines = 3
     let lines: [String]
     let width: CGFloat
     let lineHeight: CGFloat
@@ -110,14 +110,15 @@ enum BuoyLayout {
     /// a single desired width (its wider title), and both titles get that same slot.
     static func row(wants: [CGFloat], left: CGFloat, width: CGFloat, cap: CGFloat, gap: CGFloat) -> [Slot] {
         guard !wants.isEmpty else { return [] }
+        let gap = min(gap, width / CGFloat(max(1, wants.count * 2)))
         let gaps = CGFloat(wants.count - 1) * gap
-        let budget = max(CGFloat(wants.count) * 24, width - gaps)
+        let budget = max(0, width - gaps)
         let bounded = wants.map { min(cap, max(24, $0)) }
         let slots: [CGFloat]
         if bounded.reduce(0, +) <= budget {
             slots = bounded
         } else {
-            var low: CGFloat = 24, high = cap
+            var low: CGFloat = 0, high = cap
             for _ in 0..<16 {
                 let middle = (low + high) / 2
                 if bounded.reduce(CGFloat.zero, { $0 + min($1, middle) }) <= budget { low = middle }

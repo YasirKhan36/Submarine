@@ -275,6 +275,7 @@ final class SeaView: SKView {
     private var lastLayoutPreviewDays: Double = 0
     private var lastLayoutDraftKey: DraftSlotKey?
     private var captureHere: Bool { model.isCapturing(in: mode) }
+    private var lastLayoutDraftTitle: String?
     private var lastPublishedHatch = CGPoint(x: -999, y: -999)
     private var foamGlints: [(node: SKSpriteNode, xFrac: CGFloat, phase: Double, baseAlpha: CGFloat)] = []
     private var raySprites: [(node: SKSpriteNode, baseAlpha: CGFloat, phase: Double, baseX: CGFloat)] = []
@@ -685,6 +686,8 @@ final class SeaView: SKView {
     private struct Layout {
         var restX: [UUID: CGFloat] = [:]
         var buoyTitles: [UUID: BuoyTitle] = [:]
+        var surfaceTitleLines = BuoyTitle.maxLines
+        var hiddenSurfaceTitles: Set<UUID> = []
         /// Extra drop for titles on the second, staggered line of a crowded surface.
         var titleDrop: [UUID: CGFloat] = [:]
         /// Sideways slide of a surface title off its buoy's centre, so near neighbours don't force a step down.
@@ -753,6 +756,12 @@ final class SeaView: SKView {
         }
         let previewChanged = abs(previewDays - lastLayoutPreviewDays) >= 0.15 || ((previewDays == 0) != (lastLayoutPreviewDays == 0))
         if !previewChanged && draftKey == lastLayoutDraftKey && things == lastLayoutThings && model.buoyStacks == lastLayoutStacks && size == lastLayoutSize && (clock - lastLayoutClock) < 15 {
+            if let draft, draft.title != lastLayoutDraftTitle,
+               cachedLayout.buoyTitles[draft.id] != nil, let width = cachedLayout.labelMaxW[draft.id] {
+                lastLayoutDraftTitle = draft.title
+                cachedLayout.buoyTitles[draft.id] = BuoyTitle(draft.title, width: width,
+                    font: ThingNode.titleFont(scale: scaleK), maxLines: cachedLayout.surfaceTitleLines)
+            }
             return cachedLayout
         }
         lastLayoutThings = things
@@ -760,6 +769,7 @@ final class SeaView: SKView {
         lastLayoutSize = size
         lastLayoutClock = clock
         lastLayoutPreviewDays = previewDays
+        lastLayoutDraftTitle = draft?.title
         lastLayoutDraftKey = draftKey
         cachedLayout = layout(things, now: now, liveNow: liveNow, isPreview: previewDays > 0.01, draft: draft)
         return cachedLayout
@@ -819,33 +829,39 @@ final class SeaView: SKView {
         }
         let crowd: CGFloat = mode == .popup ? 4 : 7
         result.k = max(0.52, groups.count > Int(crowd) ? crowd / CGFloat(groups.count) : 1)
+        let cap: CGFloat = mode == .popup ? 130 : 175
+        result.surfaceTitleLines = groups.count > 6 ? 2 : BuoyTitle.maxLines
         let wants = groups.map { group -> CGFloat in
             group.map { thing in
+                if thing.id == activeDraft?.id { return cap }
                 let bodyWidth = max(28, radius(thing, k: result.k, up: true) * 2 + 12)
-                let naturalWidth = max(bodyWidth, naturalLabelWidth(thing.title) + TitleCard.padX * 2 + 4)
-                return thing.id == activeDraft?.id ? max(naturalWidth, mode == .popup ? 72 : 96) : naturalWidth
+                return max(bodyWidth, naturalLabelWidth(thing.title) + TitleCard.padX * 2 + 4)
             }.max() ?? 24
         }
-        let slots = BuoyLayout.row(wants: wants, left: leftBound, width: usableWidth, cap: mode == .popup ? 130 : 175, gap: 6)
+        let bodyInset = (groups.flatMap { $0 }.map { radius($0, k: result.k, up: true) }.max() ?? 0) + 4
+        let slots = BuoyLayout.row(wants: wants, left: leftBound + bodyInset, width: max(1, usableWidth - 2 * bodyInset), cap: cap, gap: 6)
         let font = ThingNode.titleFont(scale: scaleK)
         var labelDepth: CGFloat = 0
         // Titles wrap at a fixed measure, not at their slot: a short title is never clipped because its neighbours
         // are close. Then each column's block of titles is placed like a label on a chart: on the highest line where
         // it touches no label already placed, scanning left to right. A spaced-out sea stays on one line; only
         // labels that would actually collide step down, and those get a leader line up to their buoy.
-        let cap: CGFloat = mode == .popup ? 130 : 175
         let titleWidth = floor(cap - 2 - TitleCard.padX * 2)
         var labelBlocks: [CGRect] = []
         for (group, slot) in zip(groups, slots) {
-            let titles = group.map { BuoyTitle($0.title, width: titleWidth, font: font) }
+            let titles = group.map { BuoyTitle($0.title, width: titleWidth, font: font, maxLines: result.surfaceTitleLines) }
             for (thing, title) in zip(group, titles) {
                 result.restX[thing.id] = slot.x
                 result.labelMaxW[thing.id] = titleWidth
                 result.buoyTitles[thing.id] = title
             }
             let top = BuoyLayout.titleTop(radius: radius(group[group.count - 1], k: result.k, up: true))
-            let height = titles.reduce(CGFloat.zero) { $0 + TitleCard.size($1).height + BuoyLayout.titleGap }
-            let width = titles.map { TitleCard.size($0).width }.max() ?? 24
+            // Reserve the draft's largest label so editing only reshapes its own text.
+            let isDraft = group.first?.id == activeDraft?.id
+            let height = isDraft
+                ? CGFloat(result.surfaceTitleLines) * titles[0].lineHeight + TitleCard.padY * 2 + BuoyLayout.titleGap
+                : titles.reduce(CGFloat.zero) { $0 + TitleCard.size($1).height + BuoyLayout.titleGap }
+            let width = isDraft ? cap : (titles.map { TitleCard.size($0).width }.max() ?? 24)
             // Same clamp the node applies, so the footprint here is where the label really lands.
             let center = min(max(slot.x, leftBound + width / 2), max(leftBound + width / 2, rightBound - width / 2))
             // A label slides sideways before it steps down: shifted, it still reads as the same row; dropped, it starts
@@ -853,7 +869,9 @@ final class SeaView: SKView {
             let maxNudge = min(30, max(0, width / 2 - 12))
             let lowest = leftBound + width / 2, highest = max(lowest, rightBound - width / 2)
             var drop: CGFloat = 0, nudge: CGFloat = 0
+            var fitsBudget = true
             while true {
+                if top + drop + height > 100 { fitsBudget = false; break }
                 let row = CGRect(x: center - width / 2 - 4, y: top + drop, width: width + 8, height: height)
                 let hits = labelBlocks.filter { $0.intersects(row) }
                 if hits.isEmpty { labelBlocks.append(row); break }
@@ -867,10 +885,13 @@ final class SeaView: SKView {
                     if !labelBlocks.contains(where: { $0.intersects(moved) }) { placed = moved; nudge = c - center; break }
                 }
                 if let placed { labelBlocks.append(placed); break }
-                drop = (hits.map { $0.maxY }.max() ?? row.maxY) - top + 3   // + a little air for the swell
+                drop = (hits.map { $0.maxY }.max() ?? row.maxY) - top + 12   // + a little air for the swell
             }
-            for thing in group { result.titleDrop[thing.id] = drop; result.titleNudge[thing.id] = nudge }
-            labelDepth = max(labelDepth, top + drop + height)
+            for thing in group {
+                result.titleDrop[thing.id] = fitsBudget ? drop : 0; result.titleNudge[thing.id] = nudge
+                if !fitsBudget { result.hiddenSurfaceTitles.insert(thing.id) }
+            }
+            if fitsBudget { labelDepth = max(labelDepth, top + drop + height) }
         }
         let previousDeepTop = deepTop
         surfaceLabelDepth = labelDepth
@@ -1450,7 +1471,7 @@ final class SeaView: SKView {
         let expanded = nodes.values.filter { !$0.leaving && !$0.carried && !$0.isHidden && $0.zPosition > 0 }
             .sorted { $0.zPosition > $1.zPosition }
         for node in expanded {
-            if node.labelWorldRect().contains(wp) { return (node, true) }
+            if node.titleVisible && node.labelWorldRect().contains(wp) { return (node, true) }
             let extraMargin = mode == .chart ? max(10, 18 - node.r) : 10
             if let stack = cachedLayout.stackOf[node.id], assembledStacks.contains(stack.id),
                let top = nodes[stack.top], let lower = nodes[stack.bottom] {
@@ -1476,7 +1497,7 @@ final class SeaView: SKView {
             }
             if let dist, dist < bestScore {
                 bestScore = dist; best = (node, false)
-            } else if dist == nil {
+            } else if dist == nil && node.titleVisible {
                 let rect = node.labelWorldRect()
                 if rect.contains(wp) {
                     let score = 1000 + hypot(wp.x - rect.midX, wp.y - rect.midY)
@@ -2355,7 +2376,8 @@ final class SeaView: SKView {
         let lane = useClearLane
             ? clearSubLane(aroundY: subTargetY, minX: subMinX, maxX: subMaxX, hullHalfW: subHalfW)
             : (homeX: dockX, patrolHalf: 0)
-        sub.update(clock: clock, dt: dt, docked: captureHere, homeX: lane.homeX, homeY: subTargetY,
+        let lampHomeY = aim.followsBuoy ? (aim.point?.y ?? subTargetY) : subTargetY
+        sub.update(clock: clock, dt: dt, docked: captureHere, homeX: lane.homeX, homeY: lampHomeY,
                    patrolHalfWidth: captureHere ? 0 : lane.patrolHalf, minX: subMinX, maxX: subMaxX,
                    swellOffset: subSwellY, swellSlope: subSwellSlope,
                    depthFraction: subDepthFraction,
@@ -2368,7 +2390,7 @@ final class SeaView: SKView {
         if !captureHere {
             for node in nodes.values where !node.leaving && !node.carried && !node.isHidden {
                 let bodyRect = CGRect(x: node.x - node.r - 4, y: node.y - node.r * 1.4, width: (node.r + 4) * 2, height: node.r * 2.4)
-                if subRect.intersects(bodyRect) || subRect.intersects(node.labelWorldRect()) {
+                if subRect.intersects(bodyRect) || (node.titleVisible && subRect.intersects(node.labelWorldRect())) {
                     subOverlapsItem = true
                     break
                 }
@@ -2448,7 +2470,7 @@ final class SeaView: SKView {
             let r = radius(t, k: lay.k, up: up)
             let isSelected = model.selectedID == t.id
             if node.id != grabbedID, node.drifting { node.drifting = false; node.alpha = 1 }
-            node.titleTucked = node.id == grabbedID && node.kind == .task
+            node.titleTucked = (node.id == grabbedID && node.kind == .task) || (lay.hiddenSurfaceTitles.contains(t.id) && model.selectedID != t.id && hoveredID != t.id)
             let grouped = grabbedID != nil && grab?.movingPair?.stack.members.contains(t.id) == true
             node.glowGold = grouped || (node.id == grabbedID && bird.state == .ready && bird.targetID == node.id)
             let isHovered = hoveredID == t.id
@@ -2466,7 +2488,7 @@ final class SeaView: SKView {
                        storm: storm, raining: raining, sub: subText, buoyTitle: lay.buoyTitles[t.id],
                        description: model.description(t.id))
             if node.carried { continue }
-            node.labelNudge = up ? lay.titleNudge[t.id] ?? 0 : 0
+            node.labelNudge = up ? (lay.restX[t.id] ?? node.x) - node.x + (lay.titleNudge[t.id] ?? 0) : 0
             if let drop = lay.titleDrop[t.id], drop > 0, lay.stackOf[t.id] == nil {
                 node.placeBuoyTitle(top: BuoyLayout.titleTop(radius: r) + drop)
             }
@@ -3034,8 +3056,17 @@ final class SeaView: SKView {
                 storm: up ? Sea.storm(draft, now: now) : nil, raining: up && Sea.isRaining(draft, now: now),
                 sub: subLabel(draft, up: up, now: now), buoyTitle: up ? lay.buoyTitles[draft.id] : nil)
         let slotX = lay.restX[draft.id] ?? ((leftBound + rightBound) / 2)
+        g.titleTucked = up && lay.hiddenSurfaceTitles.contains(draft.id)
         let target = rest(draft, x: slotX, r: r, now: now, phase: 0, ideaSwim: lay.ideaSwim, cachedUp: up, cachedFathom: liveFathom, allowFloat: false)
         g.x += (target.x - g.x) * 0.14; g.y += (target.y - g.y) * 0.14
+        if up && draft.kind == .task {
+            g.labelNudge = slotX - g.x + (lay.titleNudge[draft.id] ?? 0)
+            if let drop = lay.titleDrop[draft.id], drop > 0 {
+                g.placeBuoyTitle(top: BuoyLayout.titleTop(radius: r) + drop)
+            }
+        } else {
+            g.labelNudge = 0
+        }
         g.draw(clock: clock, onSurface: up && draft.kind == .task, waveSlope: waterSurface.slope(atWorldX: g.x))
         g.clampLabels(leftBound: leftBound, rightBound: rightBound)
         g.cloud.position = CGPoint(x: g.x, y: -(waterY - cloudOffset))

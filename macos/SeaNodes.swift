@@ -65,17 +65,23 @@ import SpriteKit
     private let aura = SKSpriteNode(texture: Art.softGlow)
     private var tendrils: [SKSpriteNode] = []
     // Labels (9-slice SKSpriteNode pill — zero per-frame SKShapeNode tessellation)
-    private let labelPill = SKSpriteNode(texture: Art.labelPill)
-    private let label = SKLabelNode(), labelShadow = SKLabelNode(), sub = SKLabelNode()
     private var surfaceTitle: BuoyTitle?
     private var surfaceTitleOffset: CGFloat?
     private var surfaceTitleWidth: CGFloat = 0
     private let titleCard = SKSpriteNode()
-    private var cardKey = ""
+    private struct CardInputs: Equatable {
+        let title: String, sub: String, description: String
+        let buoyTitle: BuoyTitle?
+        let maxWidth: CGFloat, visibleWidth: CGFloat
+        let expanded: Bool, selected: Bool
+    }
+    private var cardInputs: CardInputs?
     private var titleFade: CGFloat = 1
     /// True while this label shows more than at rest (a full title, or a description underneath).
+    private(set) var restTitleLines: [String] = []
     private(set) var titleExpanded = false
     /// Hidden while the buoy is held, so its title doesn't trail under it and cover the buoy it's dropped on.
+    var titleVisible: Bool { !titleTucked && !titleCard.isHidden && titleCard.alpha > 0.15 }
     var titleTucked = false {
         didSet { if titleTucked != oldValue { titleCard.alpha = titleTucked ? 0 : titleFade } }
     }
@@ -125,7 +131,6 @@ import SpriteKit
     private var cachedNightSky: Bool? = nil
     private var lastCloudBucket: Int = -99
     private var lastRaining = false
-    private var subWidth: CGFloat = 0
     private var isTruncatedAtRest = false
 
     // Curated marine bioluminescent palette (scientific oceanic pigments, high legibility on deep indigo)
@@ -269,21 +274,6 @@ import SpriteKit
         bloom.addChild(coreSprite)
 
         // Labels + 9-slice pill sprite
-        labelPill.centerRect = CGRect(x: 0.3, y: 0.3, width: 0.4, height: 0.4)
-        labelPill.anchorPoint = CGPoint(x: 0.5, y: 0.5)
-        labelPill.alpha = 0
-        labelPill.isHidden = true
-        labelPill.zPosition = 0.5
-        addChild(labelPill)
-        for l in [labelShadow, label, sub] {
-            l.fontName = "HelveticaNeue-Medium"; l.fontSize = Self.labelFontSize(scale: scale)
-            l.horizontalAlignmentMode = .center; l.verticalAlignmentMode = .top
-            l.zPosition = l === labelShadow ? 0.6 : 0.7
-            addChild(l)
-        }
-        labelShadow.fontColor = NSColor(red: 0.01, green: 0.06, blue: 0.14, alpha: 0.72)
-        sub.fontName = "HelveticaNeue-Medium"; sub.fontSize = 9 * max(scale, 0.85)
-        sub.fontColor = NSColor(red: 0.96, green: 0.94, blue: 0.89, alpha: 0.92); sub.alpha = 0; sub.isHidden = true
 
         // Volumetric painterly weather cloud, silent overdue sheet lightning, & fine coastal rain
         cloud.isHidden = true
@@ -373,22 +363,7 @@ import SpriteKit
         let maxC = rightBound - halfW
         let cx = minC <= maxC ? min(max(x + labelNudge, minC), maxC) : (leftBound + rightBound) / 2
         labelOffsetX = cx - x
-        label.position = CGPoint(x: labelOffsetX, y: labelY)
-        labelShadow.position = CGPoint(x: labelOffsetX + 0.6, y: labelY - 0.8)
         titleCard.position = CGPoint(x: labelOffsetX, y: labelY + TitleCard.padY)
-        if labelPill.alpha > 0 {
-            let pw = renderedLabelWidth + 12
-            labelPill.size = CGSize(width: pw, height: 16)
-            labelPill.position = CGPoint(x: labelOffsetX, y: labelY - 6.0)
-        }
-        if sub.alpha > 0 && subWidth > 0 {
-            let sw = subWidth / 2
-            let sMin = leftBound + sw, sMax = rightBound - sw
-            let scx = sMin <= sMax ? min(max(x, sMin), sMax) : (leftBound + rightBound) / 2
-            sub.position = CGPoint(x: scx - x, y: labelY - 13)
-        } else {
-            sub.position = CGPoint(x: labelOffsetX, y: labelY - 13)
-        }
         if kind == .task && !renderUp {
             mooringChain.position = CGPoint(x: 0, y: -r * 0.78)
         }
@@ -496,7 +471,6 @@ import SpriteKit
                 mooringChain.isHidden = true
             }
 
-            label.fontColor = kind == .task ? .white : bloomColor.blended(withFraction: 0.74, of: .white) ?? .white
         }
 
         // Source burgee (only for external AI agent or CLI drops)
@@ -510,24 +484,25 @@ import SpriteKit
         }
 
         // Labels: one boxless card for every kind and depth. Built only when what it shows changes.
-        let full = t.title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        let focusText = selected ? (description.isEmpty ? (buoyTitle == nil ? subText : "") : description) : ""
-        let cardInputs = "\(full)|\(buoyTitle?.lines.joined(separator: "\n") ?? "-")|\(Int(maxLabelWidth))|\(Int(visibleWidth))|\(expanded)|\(selected)|\(focusText)|\(scale)|\(kind.rawValue)"
-        if cardInputs != cardKey || titleCard.parent == nil {
-            cardKey = cardInputs
+        let inputs = CardInputs(title: t.title, sub: subText, description: description, buoyTitle: buoyTitle,
+                                maxWidth: maxLabelWidth, visibleWidth: visibleWidth, expanded: expanded, selected: selected)
+        if inputs != cardInputs || titleCard.parent == nil {
+            cardInputs = inputs
+            let full = t.title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            let focusText = selected ? (description.isEmpty ? (buoyTitle == nil ? subText : "") : description) : ""
             if titleCard.parent == nil {
                 titleCard.anchorPoint = CGPoint(x: 0.5, y: 1)
                 titleCard.zPosition = 0.7
                 addChild(titleCard)
-                for node in [label, labelShadow, sub, labelPill] as [SKNode] { node.isHidden = true }
             }
             let font = Self.titleFont(scale: scale)
-            let rest = buoyTitle ?? BuoyTitle(full, width: max(24, maxLabelWidth), font: font, maxLines: 1)
+            let rest = buoyTitle ?? BuoyTitle(full, width: max(24, maxLabelWidth), font: font, maxLines: 2)
+            restTitleLines = rest.lines
             let clipped = rest.lines.joined(separator: " ") != full
             isTruncatedAtRest = clipped
-            // Selecting or hovering a clipped title shows all of it, wrapping up to three lines.
+            // Selecting or hovering a clipped title shows all of it.
             let room = min(max(rest.width, 170), visibleWidth - 24)
-            let shown = expanded && clipped ? BuoyTitle(full, width: room, font: font, maxLines: 3) : rest
+            let shown = expanded && clipped ? BuoyTitle(full, width: room, font: font, maxLines: max(1, full.split(whereSeparator: \.isWhitespace).count)) : rest
             let detail = focusText.isEmpty ? nil
                 : BuoyTitle(focusText, width: max(shown.width, room), font: Self.detailFont(scale: scale), maxLines: 2)
             let tint = kind == .task ? nil : (bloomColor.blended(withFraction: 0.74, of: .white) ?? .white)
@@ -1042,6 +1017,10 @@ import SpriteKit
         let aimX: CGFloat? = (!docked && (followsBuoy || depthFraction > 0.12)) ? aimPoint?.x : nil
         let targetX: CGFloat
         if docked { targetX = clampedHome }
+        else if followsBuoy, let aimX {
+            let side: CGFloat = aimX >= (minX + maxX) / 2 ? -1 : 1
+            targetX = min(max(aimX + side * 105, minX), maxX)
+        }
         else if let aimX { targetX = clampedHome + max(-patrolHalfWidth, min(patrolHalfWidth, aimX - clampedHome)) }
         else { targetX = clampedHome + CGFloat(sin(clock * 0.13)) * patrolHalfWidth }
         let ax = (targetX - x) * (docked ? 6 : aimX != nil ? 1.6 : 0.8) - vx * (docked ? 4 : aimX != nil ? 2.2 : 1.2)
@@ -1065,7 +1044,7 @@ import SpriteKit
         if docked {
             facing = 1
         } else if let aimX {
-            if abs(aimX - x) > 26 { facing = aimX >= x ? 1 : -1 }   // close to the pointer: keep looking the same way
+            if followsBuoy || abs(aimX - x) > 26 { facing = aimX >= x ? 1 : -1 }   // close to the pointer: keep looking the same way
         } else if abs(vx) > 4 {
             facing = vx > 0 ? 1 : -1
         }
@@ -1077,7 +1056,8 @@ import SpriteKit
         bayDoor.zRotation = -bayOpen * 1.15
         bayGlow.alpha = bayOpen * 0.88
 
-        body.xScale += (facing - body.xScale) * min(1, CGFloat(dt) * 6)
+        if followsBuoy && !docked && body.xScale * facing < 0 { body.xScale = facing }
+        else { body.xScale += (facing - body.xScale) * min(1, CGFloat(dt) * 6) }
 
         // Pitch hull subtly with vertical dive velocity & surface swell
         let divePitch = max(-0.24, min(0.24, -vy * 0.00055)) * (body.xScale >= 0 ? 1 : -1)
@@ -1094,12 +1074,19 @@ import SpriteKit
         let wantLidZ: CGFloat = (docked || openness > 0.05) ? 0.95 : 0.15
         if hatchLid.zPosition != wantLidZ { hatchLid.zPosition = wantLidZ }
 
-        // A selected buoy is aimed at from the actual lens in the pitching hull,
-        // including when it bobs above the submarine or the camera scrolls.
+        position = CGPoint(x: x, y: -(y + recoil * 4))
+        // Track from the rendered lens. Keep the beam forward while the submarine
+        // moves into range, then aim directly as the buoy bobs or the hull pitches.
         var desiredBeamAngle: CGFloat = 0
+        var buoyInCone = false
         if let aim = aimPoint, !docked, followsBuoy, let world = parent {
             let target = body.convert(CGPoint(x: aim.x, y: -aim.y), from: world)
-            desiredBeamAngle = atan2(target.y - beam.position.y, target.x - beam.position.x)
+            let dx = target.x - beam.position.x
+            if dx > 0 {
+                let angle = atan2(target.y - beam.position.y, dx)
+                buoyInCone = abs(angle) <= 0.62
+                desiredBeamAngle = max(-0.62, min(0.62, angle))
+            }
         } else if let aim = aimPoint, !docked {
             let dxWorld = (aim.x - x) * facingSign
             let dyUp = -(aim.y - y) // SpriteKit y is UP
@@ -1109,14 +1096,18 @@ import SpriteKit
         } else {
             desiredBeamAngle = CGFloat(sin(clock * 0.42)) * (0.06 + depthFraction * 0.14)
         }
-        let delta = desiredBeamAngle - beamAngle
-        beamAngle += atan2(sin(delta), cos(delta)) * min(1, CGFloat(dt) * 7.5)
+        if followsBuoy && !docked {
+            beamAngle = desiredBeamAngle
+        } else {
+            let delta = desiredBeamAngle - beamAngle
+            beamAngle += atan2(sin(delta), cos(delta)) * min(1, CGFloat(dt) * 7.5)
+        }
         beam.zRotation = beamAngle
         let deepLight = min(1, max(0, depthFraction))
         let beamScaleW: CGFloat = 1.0 + deepLight * 0.72
         let beamScaleH: CGFloat = 1.0 + deepLight * 0.58
         beam.size = CGSize(width: 165 * beamScaleW, height: 86 * beamScaleH)
-        let aimBoost: CGFloat = (aimPoint != nil && deepLight > 0.10) ? 0.14 : 0
+        let aimBoost: CGFloat = (aimPoint != nil && deepLight > 0.10 && (!followsBuoy || buoyInCone)) ? 0.14 : 0
         beam.alpha = min(0.68, 0.16 + deepLight * 0.30 + openness * 0.20 + flash * 0.18 + aimBoost)
 
         let bowBreath = 0.34 + 0.08 * CGFloat(sin(clock * 1.7))
@@ -1148,7 +1139,6 @@ import SpriteKit
         propBlades.yScale = max(0.14, CGFloat(abs(sin(propAngle))))
         propBlur.alpha = min(0.55, spin * 0.52 + diveThrust * 0.18)
         wake.particleBirthRate = docked ? 0 : (1.8 + spin * 9.0 + diveThrust * 4.5)
-        position = CGPoint(x: x, y: -(y + recoil * 4))
     }
 }
 

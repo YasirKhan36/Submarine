@@ -12,6 +12,7 @@ final class DepthRuler: SKNode {
     private let line = SKSpriteNode(color: NSColor(red: 0.93, green: 0.95, blue: 0.96, alpha: 1), size: CGSize(width: 1, height: 1))
     private var marks: [(tick: SKSpriteNode, label: SKSpriteNode)] = []
     private let knob = SKSpriteNode(texture: DepthRuler.knobTexture)
+    var knobWorldY: CGFloat { -knob.position.y }
     private let readout = SKSpriteNode()
     private var readoutText = ""
 
