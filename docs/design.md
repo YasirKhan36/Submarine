@@ -63,6 +63,8 @@ Settled and drifted things are removed from the sea file. Undo is available for 
 
 ## Interaction sound
 
+In the sea, a buoy or creature lifts slightly as it comes under drag, the tow point lights when the submarine can take it, and the hatch catches the light as it closes on a saved capture. These cues work with Sound effects off.
+
 Sound effects are off by default. Welcome and Settings share one preference. Enabling it plays the capture cue as a sample. Each action has a distinct recorded texture, with short edits and restrained levels. Most actions rotate through separate takes. The sound follows the visible or saved outcome. [The SonicFinder](https://researchportal.northumbria.ac.uk/en/publications/the-sonicfinder-an-interface-that-uses-auditory-icons/), [Guidelines for the Creation of Earcons](https://www.dcs.gla.ac.uk/~stephen/earcon_guidelines.shtml)
 
 | Interaction | Sound | When it plays |

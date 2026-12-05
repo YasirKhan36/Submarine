@@ -7,7 +7,7 @@ import SwiftUI
 
 @MainActor final class SeaModel: ObservableObject {
     struct LastGone { let thing: Thing; let how: Gone.How }
-    struct Arrival { let external: Bool; var shown = false }
+    struct Arrival { let external: Bool; var fromHatch = false; var shown = false }
 
     private struct PendingPatch {
         var kind: Kind?
@@ -235,8 +235,8 @@ import SwiftUI
     /// Development aid only (see -HoldCapture): text the hatch starts with.
     var heldCaptureText: String?
 
-    @discardableResult func add(_ thing: Thing) -> Bool {
-        arrivals[thing.id] = Arrival(external: false)
+    @discardableResult func add(_ thing: Thing, fromHatch: Bool = false) -> Bool {
+        arrivals[thing.id] = Arrival(external: false, fromHatch: fromHatch)
         let saved = apply { $0.add(thing) }
         if !saved { arrivals.removeValue(forKey: thing.id) }
         return saved
@@ -1254,7 +1254,7 @@ struct CapturePanel: View {
         t.id = UUID(); t.sunkAt = .now; t.created = .now; t.updated = .now
         draftID = UUID()
         model.draft = nil
-        if model.add(t) { SoundEffects.shared.play(.drop) }
+        if model.add(t, fromHatch: true) { SoundEffects.shared.play(.drop) }
         text = ""; parsed = Capture.parse(""); due = nil; dateText = ""; dateBad = false; earlyDays = nil; showWeather = false; showCalendar = false; touched = false; applyDefaults()
         withAnimation(.spring(response: 0.3)) { model.captureOpen = false }
     }

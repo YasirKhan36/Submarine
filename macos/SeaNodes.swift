@@ -16,7 +16,9 @@ import SpriteKit
     var r: CGFloat = 12, m: CGFloat = 1
     var falling = false, carried = false, drifting = false, leaving = false, wasUp = true, glowGold = false
     var birth: TimeInterval?, bayOpened = false, traveling = false, hauling = false, travelStart: TimeInterval = 0, pulsedThisBeat = false
+    var fromHatch = false
     var popScale: CGFloat = 1, unfurl: CGFloat = 1, pulseKick: CGFloat = 0
+    var grip: CGFloat = 0
     /// Transient illumination from the submarine's headlamp (0..1) and acoustic sonar echo flare (0..1).
     var illumination: CGFloat = 0
     var sonarEcho: CGFloat = 0
@@ -38,6 +40,7 @@ import SpriteKit
 
     private let halo = SKSpriteNode(texture: Art.halo)
     /// A brass ring that pops in around the selected item and breathes, so the selection is obvious at a glance.
+    private let selection = SKNode()
     private let selectRing = SKSpriteNode(texture: Art.pingRing)
     private var ringShown = false
     private var ringKey: CGFloat = -1   // radius, plus a kind offset: the ring sits differently on tasks and ideas
@@ -136,7 +139,8 @@ import SpriteKit
 
         addChild(aura); aura.blendMode = .add; aura.colorBlendFactor = 1; aura.zPosition = -0.5
         addChild(halo); halo.alpha = 0; halo.isHidden = true; halo.zPosition = -0.3
-        addChild(selectRing); selectRing.alpha = 0; selectRing.isHidden = true; selectRing.zPosition = -0.25
+        addChild(selection); selection.zPosition = -0.25
+        selection.addChild(selectRing); selectRing.alpha = 0; selectRing.isHidden = true
         selectRing.color = NSColor(red: 0.96, green: 0.80, blue: 0.46, alpha: 1); selectRing.colorBlendFactor = 1
 
         echoRing.blendMode = .add
@@ -576,6 +580,7 @@ import SpriteKit
     func draw(clock: TimeInterval, onSurface: Bool, waveSlope: CGFloat) {
         position = CGPoint(x: x, y: -y)
         setScale(popScale)
+        selection.alpha = 1 - grip * 0.55
 
         // Apply Sonar Lock search dimming cleanly without fighting drifting alpha
         if !drifting {
@@ -613,10 +618,11 @@ import SpriteKit
             lightningGlow.isHidden = true
         }
 
+        let lift = 1 + grip * 0.055
         if kind == .task {
             let tilt = onSurface ? -atan(waveSlope) : -max(-0.42, min(0.42, vx * 0.001))
             let stretch = 1 + min(0.16, abs(vy) / 2200)
-            buoy.zRotation = tilt; buoy.xScale = 1 / stretch; buoy.yScale = stretch
+            buoy.zRotation = tilt; buoy.xScale = lift / stretch; buoy.yScale = lift * stretch
 
             // Refracted submerged keel shows softly only while resting in surface water
             let showKeel = onSurface && !falling && !carried
@@ -672,7 +678,7 @@ import SpriteKit
             let coil = 1 - breachCharge * 0.14
             let squeeze = (1 + CGFloat(pulse) * (0.055 + currentBuoyancy * 0.03) * unfurl + pulseKick * 0.24) * coil
             bloom.zRotation = -max(-0.48, min(0.48, vx * 0.0024))
-            bloom.xScale = 1 / squeeze; bloom.yScale = squeeze
+            bloom.xScale = lift / squeeze; bloom.yScale = lift * squeeze
 
             if creatureSpecies == 0 {
                 // Sea Angel translucent wings beat in graceful rhythmic strokes
@@ -776,8 +782,14 @@ import SpriteKit
     private let divePlane = SKSpriteNode(texture: Art.submarineDivePlane)
     private let periscope = SKSpriteNode(texture: Art.submarinePeriscope)
     private let hatchLid = SKSpriteNode(texture: Art.submarineHatch)
+    private let hatchGlint = SKSpriteNode(texture: Art.softGlow)
     private let bayDoor = SKSpriteNode(texture: Art.submarineBayDoor)
     private let bayGlow = SKSpriteNode(texture: Art.softGlow)
+    private let towLamp = SKSpriteNode(texture: Art.softGlow)
+    var towReady: Bool {
+        get { !towLamp.isHidden }
+        set { towLamp.isHidden = !newValue }
+    }
     private let propBlades = SKSpriteNode(texture: Art.submarinePropeller)
     private let propBlur = SKSpriteNode(texture: Art.softGlow)
     private let bowGlow = SKSpriteNode(texture: Art.softGlow)
@@ -861,6 +873,24 @@ import SpriteKit
         hatchLid.zPosition = 0.15
         body.addChild(hatchLid)
 
+        hatchGlint.size = CGSize(width: 14, height: 6)
+        hatchGlint.position = CGPoint(x: 6, y: 0)
+        hatchGlint.color = NSColor(red: 1, green: 0.84, blue: 0.5, alpha: 1)
+        hatchGlint.colorBlendFactor = 1
+        hatchGlint.blendMode = .add
+        hatchGlint.alpha = 0
+        hatchGlint.zPosition = 0.01
+        hatchLid.addChild(hatchGlint)
+
+        towLamp.size = CGSize(width: 17, height: 8)
+        towLamp.position = CGPoint(x: 2, y: -11.5)
+        towLamp.color = NSColor(red: 0.58, green: 0.95, blue: 0.89, alpha: 1)
+        towLamp.colorBlendFactor = 1
+        towLamp.blendMode = .add
+        towLamp.isHidden = true
+        towLamp.zPosition = 0.2
+        body.addChild(towLamp)
+
         // Warm tungsten glow inside the bow observation dome & midship brass portholes
         bowGlow.size = CGSize(width: 24, height: 24)
         bowGlow.position = CGPoint(x: 32, y: 0.5)
@@ -935,9 +965,18 @@ import SpriteKit
     }
 
     /// Releasing something from the bay or hauling an item: recoil and propeller spin-up burst.
-    func release() { recoil = 1; spin = 1; flash = max(flash, 0.65) }
+    func release(strength: CGFloat = 1) { recoil = strength; spin = strength; flash = max(flash, strength * 0.65) }
     /// The bay door swings open under the hull and the portholes flash.
-    func openBay() { bayOpen = 1; flash = 1 }
+    func openBay(flash strength: CGFloat = 1) { bayOpen = 1; flash = max(flash, strength) }
+    func acknowledgeCapture() {
+        hatchGlint.removeAllActions()
+        hatchGlint.alpha = 0.8
+        hatchGlint.run(.sequence([.wait(forDuration: 0.10), .fadeOut(withDuration: 0.23)]))
+    }
+    func clearCaptureGlint() {
+        hatchGlint.removeAllActions()
+        hatchGlint.alpha = 0
+    }
     /// Brief cabin flash when firing a manual Sonar Ping or tow-line launch.
     func pulseCabin() { flash = max(flash, 0.9); spin = max(spin, 0.45) }
 
