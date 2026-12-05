@@ -7,7 +7,7 @@ import SwiftUI
 
 @MainActor final class SeaModel: ObservableObject {
     struct LastGone { let thing: Thing; let how: Gone.How }
-    struct Arrival { let external: Bool; var fromHatch = false; var shown = false }
+    struct Arrival { let external: Bool; var captureSource: SeaScene.Mode?; var shown = false }
 
     private struct PendingPatch {
         var kind: Kind?
@@ -235,8 +235,8 @@ import SwiftUI
     /// Development aid only (see -HoldCapture): text the hatch starts with.
     var heldCaptureText: String?
 
-    @discardableResult func add(_ thing: Thing, fromHatch: Bool = false) -> Bool {
-        arrivals[thing.id] = Arrival(external: false, fromHatch: fromHatch)
+    @discardableResult func add(_ thing: Thing, fromHatch source: SeaScene.Mode? = nil) -> Bool {
+        arrivals[thing.id] = Arrival(external: false, captureSource: source)
         let saved = apply { $0.add(thing) }
         if !saved { arrivals.removeValue(forKey: thing.id) }
         return saved
@@ -869,6 +869,7 @@ struct CapturePanel: View {
     }
 
     @ObservedObject var model: SeaModel
+    let mode: SeaScene.Mode
     @State private var text = ""
     @State private var kind: Kind = .task
     @State private var buoyancy = 0.6
@@ -1254,7 +1255,7 @@ struct CapturePanel: View {
         t.id = UUID(); t.sunkAt = .now; t.created = .now; t.updated = .now
         draftID = UUID()
         model.draft = nil
-        if model.add(t, fromHatch: true) { SoundEffects.shared.play(.drop) }
+        if model.add(t, fromHatch: mode) { SoundEffects.shared.play(.drop) }
         text = ""; parsed = Capture.parse(""); due = nil; dateText = ""; dateBad = false; earlyDays = nil; showWeather = false; showCalendar = false; touched = false; applyDefaults()
         withAnimation(.spring(response: 0.3)) { model.captureOpen = false }
     }
@@ -1387,15 +1388,15 @@ private struct PanelHeightKey: PreferenceKey {
 /// The panel anchored so its bottom edge sits just above the hatch; opening the deadline tray grows it upward.
 struct HatchAnchored: View {
     @ObservedObject var model: SeaModel
-    let index: Int
+    let mode: SeaScene.Mode
     @State private var panelHeight: CGFloat = 86
 
     var body: some View {
         GeometryReader { geo in
             let panelW: CGFloat = 318
             let margin: CGFloat = 8
-            let topMargin: CGFloat = index == 1 ? 34 : 8
-            let hatch = model.hatch[index]
+            let topMargin: CGFloat = mode == .chart ? 34 : 8
+            let hatch = model.hatch[mode.hatchIndex]
             let halfW = panelW / 2
             let x = min(max(hatch.x, halfW + margin), max(halfW + margin, geo.size.width - halfW - margin))
             let maxBottom = max(topMargin + panelHeight, geo.size.height - margin)
@@ -1405,7 +1406,7 @@ struct HatchAnchored: View {
                     .frame(width: panelW, height: bottomY)
                     .allowsHitTesting(false)
                     .overlay(alignment: .bottom) {
-                        CapturePanel(model: model)
+                        CapturePanel(model: model, mode: mode)
                             .background(GeometryReader { p in
                                 Color.clear.preference(key: PanelHeightKey.self, value: p.size.height)
                             })
@@ -1509,7 +1510,7 @@ struct PopupRoot: View {
     var body: some View {
         ZStack {
             SeaSpriteView(mode: .popup, model: model, paused: !model.popupVisible)
-            HatchAnchored(model: model, index: 0)
+            HatchAnchored(model: model, mode: .popup)
             VStack {
                 HStack {
                     Spacer()
@@ -1609,7 +1610,7 @@ struct WindowRoot: View {
                     ZStack {
                         SeaSpriteView(mode: .chart, model: model, paused: tab != .sea || !model.windowVisible, hidden: tab != .sea)
                             .ignoresSafeArea(.container, edges: .top)
-                        HatchAnchored(model: model, index: 1)
+                        HatchAnchored(model: model, mode: .chart)
                             .ignoresSafeArea(.container, edges: .top)
                         VStack { Spacer(); UndoToast(model: model, shortcutEnabled: tab == .sea).padding(.bottom, 12) }
                     }

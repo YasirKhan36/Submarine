@@ -31,7 +31,11 @@ final class SeaView: SKView {
 
 
 @MainActor final class SeaScene: SKScene {
-    enum Mode { case popup, chart }
+    enum Mode {
+        case popup, chart
+
+        var hatchIndex: Int { self == .popup ? 0 : 1 }
+    }
     let mode: Mode
     let model: SeaModel
 
@@ -1069,6 +1073,10 @@ final class SeaView: SKView {
     }
 
     private func endGrab() {
+        if let grab, let node = nodes[grab.id], node.drifting {
+            node.drifting = false
+            node.alpha = node.searchFade
+        }
         grab = nil; prevDragWorld = nil; wasDragBelowThermocline = nil
         sub.towReady = false
     }
@@ -1145,6 +1153,14 @@ final class SeaView: SKView {
                         offset: CGVector(dx: worldPointer.x - hit.x, dy: worldPointer.y - hit.y),
                         attached: hit.kind == .task && hit.wasUp,
                         secondClick: sameSecondClick)
+            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                let atSurface = hit.kind == .task && hit.wasUp
+                hit.vy += atSurface ? 70 : 25
+                if atSurface {
+                    ripple(at: hit.x)
+                    waterSurface.impulse(atWorldX: hit.x, velocity: 72, radius: max(18, hit.r * 1.4))
+                }
+            }
             return
         }
         lastClick = nil
@@ -1236,9 +1252,6 @@ final class SeaView: SKView {
         pointer = viewPoint(event)
         if var g = grab, !g.moved, hypot(pointer.x - g.start.x, pointer.y - g.start.y) > 5 {
             g.moved = true; g.secondClick = false; grab = g; lastClick = nil
-            if g.attached, let held = nodes[g.id], !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                waterSurface.impulse(atWorldX: held.x, velocity: 30, radius: max(14, held.r))
-            }
         }
         if var b = bottleGrab, !b.moved, hypot(pointer.x - b.start.x, pointer.y - b.start.y) > 5 {
             b.moved = true; bottleGrab = b; Tips.shared.open = false
@@ -2218,8 +2231,9 @@ final class SeaView: SKView {
                 model.markArrivalShown(t.id)
                 // The submarine releases it from its bay; it floats up or sinks to where it belongs.
                 node.birth = clock + (arrival.external ? 0.9 : 0.3)   // from outside: the sub hears it first; from the hatch: let the box close
-                node.fromHatch = arrival.fromHatch
-                if arrival.fromHatch && !arrival.shown { sub.acknowledgeCapture() }
+                node.fromHatch = arrival.captureSource != nil
+                // Both seas can animate the arrival, but only the hatch that saved it confirms the action.
+                if arrival.captureSource == mode { sub.acknowledgeCapture() }
                 if arrival.external { sub.ping() }
                 node.x = sub.bay.x; node.y = sub.bay.y; node.isHidden = true
             } else {
@@ -2464,14 +2478,14 @@ final class SeaView: SKView {
         let lid = sub.hatchWorld
         let hatch = CGPoint(x: lid.x, y: lid.y - camY)
         lastPublishedHatch = hatch
-        let index = mode == .popup ? 0 : 1
+        let index = mode.hatchIndex
         if model.hatch[index] != hatch { model.hatch[index] = hatch }
     }
 
     private func publishHatch(screenPoint: CGPoint? = nil) {
         let hatch = screenPoint ?? CGPoint(x: dockX, y: subY - 20 * abs(sub.yScale))
         lastPublishedHatch = hatch
-        let index = mode == .popup ? 0 : 1
+        let index = mode.hatchIndex
         DispatchQueue.main.async { [model] in if model.hatch[index] != hatch { model.hatch[index] = hatch } }
     }
 
