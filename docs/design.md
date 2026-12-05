@@ -35,6 +35,16 @@ When you drag something to a new depth, Submarine finds the answer that would pu
 - **Deadline:** how early it surfaces. The deadline itself never moves by dragging.
 - **Up through the surface:** it gets pinned to the surface. A creature dragged up through the surface becomes a task.
 
+## Buoy stacks
+
+Drag the body of one surfaced buoy over another and hold still until the preview ring fills. Release to make a pair. Both tasks must be undated or due on the same calendar day. Click either body or title to select its task. Drag the upper body to peel it off. Drag the lower body to move both.
+
+Hold a pair in the sky until the larger bird lands, then release to settle both. One Undo restores the pair. A pair released beside the sea, below the surface, or over the submarine returns to its surface slot. Peel the upper buoy first to move, tow, or drift a single item, or use the inspector on the individual task.
+
+Each task keeps its own date, buoyancy and surfacing time. When either task is below the surface, the two are drawn at their own depths. A date edit that makes the dates incompatible, a type change, or an individual removal breaks the link. The link uses the calendar and time zone when it was made.
+
+`buoy-stacks.json` lives next to `sea.json` and shares its writer lock. Older CLI and MCP versions can continue to write the sea file. The app checks links when it reads changes, and the sea file records grouped settlement and restoration in a single write each.
+
 ## Vocabulary
 
 | Thing | Word in the UI | In the world |

@@ -6,7 +6,11 @@ import SwiftUI
 // MARK: - Shared state for the popup, the window, and both seas
 
 @MainActor final class SeaModel: ObservableObject {
-    struct LastGone { let thing: Thing; let how: Gone.How }
+    struct LastGone {
+        let thing: Thing
+        let how: Gone.How
+        var stack: BuoyStackSettlement? = nil
+    }
     struct Arrival { let external: Bool; var shown = false }
 
     private struct PendingPatch {
@@ -47,6 +51,7 @@ import SwiftUI
         didSet { floaterOutings.sync(Set(things.lazy.filter(Sea.isFloater).map(\.id))) }
     }
     @Published private(set) var gone: [Gone] = []
+    @Published private(set) var buoyStacks: [BuoyStack] = []
     @Published var selectedID: UUID? {
         didSet {
             if oldValue != selectedID { flushPendingWrites() }
@@ -96,6 +101,7 @@ import SwiftUI
     private var writeSoon: DispatchWorkItem?
     private var pendingPatches: [UUID: PendingPatch] = [:]
     private var lastFileStamp: FileStamp?
+    private var lastStacksStamp: FileStamp?
     private var hasLoadedOnce = false
 
     init(store: Store) {
@@ -115,7 +121,10 @@ import SwiftUI
             return
         }
         let stamp = FileStamp.of(store.url)
-        if hasLoadedOnce && stamp != nil && stamp == lastFileStamp { return }
+        if hasLoadedOnce && stamp != nil && stamp == lastFileStamp {
+            if FileStamp.of(store.buoyStacksURL) != lastStacksStamp { refreshBuoyStacks() }
+            return
+        }
         do {
             let file = try store.loadFile()
             lastFileStamp = stamp
@@ -131,6 +140,7 @@ import SwiftUI
             if file.things != things { things = file.things }
             if file.gone != gone { gone = file.gone }
             problem = nil; readOnly = false
+            refreshBuoyStacks()
             if firstLoad || changed { onSeaChanged() }
         } catch { problem = "Couldn't read \(store.url.path). Fix or move it; Submarine won't write over it."; readOnly = true }
     }
@@ -156,7 +166,6 @@ import SwiftUI
                 self.reloadSoon?.cancel()
                 let work = DispatchWorkItem { [weak self] in
                     guard let self else { return }
-                    if let stamp = FileStamp.of(self.store.url), stamp == self.lastFileStamp { return }
                     self.reload()
                 }
                 self.reloadSoon = work
@@ -190,6 +199,7 @@ import SwiftUI
                 }
             }
             things = out.file.things; gone = out.file.gone; problem = nil
+            refreshBuoyStacks()
             if notify { onSeaChanged() }
         } catch {
             if !patches.isEmpty { pendingPatches = patches }
@@ -262,12 +272,70 @@ import SwiftUI
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
     }
 
+    private func refreshBuoyStacks() {
+        let stamp = FileStamp.of(store.buoyStacksURL)
+        defer { lastStacksStamp = stamp }
+        do {
+            let stacks = try store.readBuoyStacks()
+            if buoyStacks != stacks { buoyStacks = stacks }
+        } catch {
+            buoyStacks = []
+            problem = "Couldn't read buoy stacks. Check \(store.buoyStacksURL.path)."
+        }
+    }
+
+    func stackDrag(_ stack: BuoyStack) -> BuoyStackDrag? {
+        guard let top = things.first(where: { $0.id == stack.top }),
+              let bottom = things.first(where: { $0.id == stack.bottom }),
+              stack.surfaced(top, bottom, now: .now) else { return nil }
+        return BuoyStackDrag(stack: stack, top: top, bottom: bottom)
+    }
+
+    @discardableResult
+    private func changeStack(_ body: () throws -> Void) -> Bool {
+        flushPendingWrites()
+        guard !readOnly else { return false }
+        do {
+            try body()
+            reload()
+            return true
+        } catch BuoyStackError.changed {
+            reload()
+            problem = "The buoys changed before the drop. Try again."
+        } catch {
+            problem = "Couldn't save the buoy stack."
+        }
+        return false
+    }
+
+    func linkBuoys(top: Thing, bottom: Thing) -> Bool {
+        changeStack { try store.linkBuoys(top: top, bottom: bottom) }
+    }
+
+    func peelBuoy(_ drag: BuoyStackDrag) -> Bool {
+        changeStack { try store.peelBuoy(drag) }
+    }
+
+    func settleBuoyStack(_ drag: BuoyStackDrag) -> Bool {
+        var receipt: BuoyStackSettlement?
+        guard changeStack({ receipt = try store.settleBuoyStack(drag) }), let receipt else { return false }
+        if let selectedID, drag.stack.members.contains(selectedID) { self.selectedID = nil }
+        showUndo(LastGone(thing: drag.bottom, how: .settled, stack: receipt))
+        NotificationCenter.default.post(name: Tips.didSettle, object: nil)
+        return true
+    }
+
     func remove(_ id: UUID, how: Gone.How) {
         guard let thing = things.first(where: { $0.id == id }) else { return }
-        lastGone = LastGone(thing: thing, how: how)
         if selectedID == id { selectedID = nil }
         apply { $0.remove(id, how: how) }
+        if things.contains(where: { $0.id == id }) { return }
         if how == .settled { NotificationCenter.default.post(name: Tips.didSettle, object: nil) }
+        showUndo(LastGone(thing: thing, how: how))
+    }
+
+    private func showUndo(_ action: LastGone) {
+        lastGone = action
         clearGone?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.lastGone = nil }
         clearGone = work
@@ -276,12 +344,18 @@ import SwiftUI
 
     func undo() {
         guard let last = lastGone else { return }
-        lastGone = nil
-        restore(last.thing.id)
+        if let stack = last.stack {
+            if changeStack({ try store.undoBuoyStack(stack) }) { lastGone = nil }
+        } else {
+            lastGone = nil
+            restore(last.thing.id)
+        }
     }
 
     /// From Recently settled: it comes back on the surface, released by the submarine.
     func restore(_ id: UUID) {
+        // Reconcile a removed partner before a single restore can make the pair live again.
+        refreshBuoyStacks()
         arrivals[id] = Arrival(external: false)
         apply { $0.restore(id) }
     }
@@ -1418,7 +1492,9 @@ struct UndoToast: View {
         if let gone = model.lastGone {
             HStack(spacing: 8) {
                 Image(systemName: gone.how == .settled ? "bird" : "water.waves").font(.system(size: 11))
-                Text("\(gone.how == .settled ? "Settled" : "Drifted away") “\(gone.thing.title)”").lineLimit(1)
+                Text(gone.stack == nil
+                     ? "\(gone.how == .settled ? "Settled" : "Drifted away") “\(gone.thing.title)”"
+                     : "Settled 2 buoys").lineLimit(1)
                 Button("Undo") { model.undo() }
                     .buttonStyle(BevelButtonStyle(tint: Ink.ivory.opacity(0.9), capsule: true))
             }

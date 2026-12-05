@@ -61,6 +61,13 @@ import SpriteKit
     // Labels (9-slice SKSpriteNode pill — zero per-frame SKShapeNode tessellation)
     private let labelPill = SKSpriteNode(texture: Art.labelPill)
     private let label = SKLabelNode(), labelShadow = SKLabelNode(), sub = SKLabelNode()
+    private lazy var extraLabels = (0..<2).map { _ in (label: SKLabelNode(), shadow: SKLabelNode()) }
+    private var surfaceTitle: BuoyTitle?
+    private var surfaceLabelsInstalled = false
+    private var surfaceTitleOffset: CGFloat?
+    private var surfaceTitleWidth: CGFloat = 0
+
+    func placeBuoyTitle(top: CGFloat? = nil) { surfaceTitleOffset = top }
     // Weather cloud & rain
     private let cloudSprite = SKSpriteNode()
     private let lightningGlow = SKSpriteNode(texture: Art.softGlow)
@@ -312,7 +319,7 @@ import SpriteKit
     }
 
     private var labelVerticalOffset: CGFloat {
-        if kind == .task { return -(r * 1.02 + 4) }
+        if kind == .task { return -(surfaceTitleOffset ?? BuoyLayout.titleTop(radius: r)) }
         switch creatureSpecies {
         case 0: return -(r * 1.08 + 4) // Sea Angel
         case 1: return -(r * 1.56 + 4) // Comb Jelly
@@ -323,6 +330,10 @@ import SpriteKit
 
     func labelWorldRect() -> CGRect {
         let labelY = labelVerticalOffset
+        if let title = surfaceTitle {
+            let width = min(surfaceTitleWidth + 4, max(24, title.width + 4))
+            return CGRect(x: x + labelOffsetX - width / 2, y: y - labelY - 1, width: width, height: title.height + 2)
+        }
         let w = max(24, renderedLabelWidth)
         return CGRect(x: x + labelOffsetX - w / 2 - 4, y: y - labelY - 2, width: w + 8, height: 18)
     }
@@ -336,6 +347,13 @@ import SpriteKit
         labelOffsetX = cx - x
         label.position = CGPoint(x: labelOffsetX, y: labelY)
         labelShadow.position = CGPoint(x: labelOffsetX + 0.6, y: labelY - 0.8)
+        if let title = surfaceTitle {
+            for (index, pair) in extraLabels.enumerated() {
+                let y = labelY - CGFloat(index + 1) * title.lineHeight
+                pair.label.position = CGPoint(x: labelOffsetX, y: y)
+                pair.shadow.position = CGPoint(x: labelOffsetX + 0.6, y: y - 0.8)
+            }
+        }
         if labelPill.alpha > 0 {
             let pw = renderedLabelWidth + 12
             labelPill.size = CGSize(width: pw, height: 16)
@@ -356,8 +374,12 @@ import SpriteKit
 
     func apply(_ t: Thing, up: Bool, r newR: CGFloat, depthNorm: CGFloat, nightSky: Bool,
                selected: Bool, expanded: Bool, maxLabelWidth: CGFloat, visibleWidth: CGFloat,
-               storm: Double?, raining: Bool, sub subText: String) {
+               storm: Double?, raining: Bool, sub subText: String, buoyTitle: BuoyTitle? = nil) {
         kind = t.kind
+        surfaceTitleOffset = nil
+        let previousTitle = surfaceTitle
+        surfaceTitle = buoyTitle
+        surfaceTitleWidth = maxLabelWidth
         renderUp = up
         currentBuoyancy = CGFloat(t.buoyancy)
         currentStorm = storm ?? 0
@@ -469,7 +491,36 @@ import SpriteKit
         // Label caching & clamping budget
         let maxWKey = Int(maxLabelWidth.rounded())
         let visWKey = Int(visibleWidth.rounded())
-        if cachedTitle != t.title || cachedMaxW != maxWKey || cachedVisibleW != visWKey || cachedExpanded != expanded || cachedBold != selected {
+        if let title = buoyTitle {
+            if previousTitle != title {
+                if !surfaceLabelsInstalled {
+                    for pair in extraLabels {
+                        for node in [pair.label, pair.shadow] {
+                            node.fontName = "HelveticaNeue-Medium"
+                            node.fontSize = Self.labelFontSize(scale: scale)
+                            node.fontColor = node === pair.label ? .white : labelShadow.fontColor
+                            node.horizontalAlignmentMode = .center
+                            node.verticalAlignmentMode = .top
+                            node.zPosition = node === pair.label ? 0.7 : 0.6
+                            addChild(node)
+                        }
+                    }
+                    surfaceLabelsInstalled = true
+                }
+                label.fontName = "HelveticaNeue-Medium"; labelShadow.fontName = label.fontName
+                label.text = title.lines.first
+                labelShadow.text = label.text
+                for (i, pair) in extraLabels.enumerated() {
+                    let text = i + 1 < title.lines.count ? title.lines[i + 1] : nil
+                    pair.label.text = text; pair.shadow.text = text
+                }
+                renderedLabelWidth = title.width
+                restLabelWidth = title.width
+            }
+        } else if previousTitle != nil || cachedTitle != t.title || cachedMaxW != maxWKey || cachedVisibleW != visWKey || cachedExpanded != expanded || cachedBold != selected {
+            if previousTitle != nil {
+                for pair in extraLabels { pair.label.text = nil; pair.shadow.text = nil }
+            }
             cachedTitle = t.title; cachedMaxW = maxWKey; cachedVisibleW = visWKey; cachedExpanded = expanded; cachedBold = selected
             let fontSize = Self.labelFontSize(scale: scale)
             let restFont = Art.font(size: fontSize, bold: false)
@@ -486,7 +537,7 @@ import SpriteKit
             label.fontName = selected ? "HelveticaNeue-Bold" : "HelveticaNeue-Medium"
             labelShadow.fontName = label.fontName
         }
-        let showPill = expanded && isTruncatedAtRest
+        let showPill = buoyTitle == nil && expanded && isTruncatedAtRest
         labelPill.alpha = showPill ? 1 : 0
         labelPill.isHidden = !showPill
         zPosition = expanded ? 50 : 0
@@ -495,7 +546,7 @@ import SpriteKit
             sub.text = subText
             subWidth = subText.isEmpty ? 0 : Art.textWidth(subText, font: Art.font(size: 9 * max(scale, 0.85), bold: false, mono: false))
         }
-        let showSub = selected && !subText.isEmpty
+        let showSub = buoyTitle == nil && selected && !subText.isEmpty
         sub.alpha = showSub ? 1 : 0
         sub.isHidden = !showSub
         if kind == .task && !up {
@@ -1095,6 +1146,7 @@ extension ThingNode: BirdPerch {
     private(set) var targetID: UUID?
     private(set) var start: TimeInterval = 0
     var currentPos: CGPoint { pos }
+    var size: CGFloat = 1
     private var from = CGPoint(x: -40, y: 30), pos = CGPoint(x: -40, y: 30), carryFrom = CGPoint.zero
     /// The sky glow when the current phase began, so turning back mid-way fades from where it is instead of jumping.
     private var glowFrom: CGFloat?
@@ -1191,7 +1243,8 @@ extension ThingNode: BirdPerch {
         wingBack.zRotation = 0.34 - flap * 0.58
         wingBack.yScale = 0.65 + abs(flap) * 0.35
         node.position = CGPoint(x: pos.x, y: -pos.y)
-        node.xScale = state == .retreat ? -1 : 1
+        node.xScale = state == .retreat ? -size : size
+        node.yScale = size
     }
 }
 

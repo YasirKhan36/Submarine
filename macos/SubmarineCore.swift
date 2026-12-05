@@ -621,19 +621,32 @@ struct Store {
     /// Same as `transact`, also returning the post-write file stamp captured while still holding the lock.
     @discardableResult
     func transactStamped<T>(_ body: (inout SeaFile) throws -> T) throws -> (result: T, file: SeaFile, stamp: FileStamp?) {
+        try withSeaLock {
+            var file = try loadFile()
+            let result = try body(&file)
+            file.purge()
+            try Self.encoder().encode(file).write(to: url, options: .atomic)
+            return (result, file, FileStamp.of(url))
+        }
+    }
+
+    func withSeaLock<T>(_ body: () throws -> T) throws -> T {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let fd = open(folder.appendingPathComponent(".sea.lock").path, O_CREAT | O_RDWR, 0o644)
         guard fd >= 0 else { throw CocoaError(.fileWriteNoPermission) }
-        flock(fd, LOCK_EX)
-        defer { flock(fd, LOCK_UN); close(fd) }
-        var file = try loadFile()
-        let result = try body(&file)
-        file.purge()
+        defer { close(fd) }
+        while flock(fd, LOCK_EX) != 0 {
+            guard errno == EINTR else { throw CocoaError(.fileLocking) }
+        }
+        defer { flock(fd, LOCK_UN) }
+        return try body()
+    }
+
+    static func encoder() -> JSONEncoder {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(file).write(to: url, options: .atomic)
-        return (result, file, FileStamp.of(url))
+        return encoder
     }
 }
 
