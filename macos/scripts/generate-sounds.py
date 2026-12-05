@@ -3,15 +3,18 @@
 import argparse
 import math
 from pathlib import Path
+from io import BytesIO
 import struct
 import subprocess
 from urllib.request import urlopen
 import wave
+from zipfile import ZipFile
 
 
 RATE = 24_000
 SOUNDS = Path(__file__).resolve().parents[1] / "Sounds"
 PREVIEWS = "https://cdn.freesound.org/previews/"
+GAME_AUDIO = "https://opengameart.org/sites/default/files/"
 SOURCES = {
     "cork": "875/875426_16682330-hq.mp3",
     "cloth": "584/584866_9735996-hq.mp3",
@@ -21,31 +24,36 @@ SOURCES = {
     "swish": "154/154648_2592500-hq.mp3",
     "lever": "403/403560_3012788-hq.mp3",
     "clasp": "822/822397_14007850-hq.mp3",
-    "latch": "815/815491_13504080-hq.mp3",
     "bubble": "395/395556_2247456-hq.mp3",
-    "splash": "451/451126_2927958-hq.mp3",
     "sonar": "32/32093_114160-hq.mp3",
+}
+WAVE_SOURCES = {
+    "light-tap": "UI_SFX_Set.zip#click1.wav",
+    "light-switch": "UI_SFX_Set.zip#switch11.wav",
+    "surface-splash": "splash1_0.wav",
+    "trailing-water": "splash2_0.wav",
+    "soft-bubble": "bubbles-single2.wav",
 }
 
 # Source, start and duration in seconds, high-pass and low-pass in Hz, peak and RMS ceilings in dBFS.
 EDITS = {
     "drop":     ("cork",        0.116, 0.104,  90, 1750, -25, -37),
     "drop-2":   ("cork",        0.516, 0.110,  95, 1600, -25, -37),
-    "drop-3":   ("cork",        4.107, 0.106,  95, 1700, -25, -37),
+    "drop-3":   ("light-tap",   0.000, 0.090, 130, 1750, -25, -37),
     "settle":   ("cloth-soft",  0.122, 0.214, 215, 3200, -23, -35),
     "settle-2": ("cloth",      17.291, 0.207, 240, 3000, -23, -35),
     "drift":    ("swish",       7.340, 0.219, 160, 1850, -26, -38),
-    "drift-2":  ("swish",      22.080, 0.214, 160, 1850, -26, -38),
+    "drift-2":  ("trailing-water", 0.776, 0.208, 175, 1450, -26, -38),
     "restore":  ("clasp",       0.072, 0.119, 220, 3150, -25, -37),
-    "restore-2": ("latch",      2.370, 0.126, 190, 2900, -25, -37),
+    "restore-2": ("light-switch", 0.055, 0.129, 205, 2400, -25, -37),
     "lift":     ("lever",       0.184, 0.144, 200, 1450, -26, -38),
     "lift-2":   ("lever",       2.775, 0.141, 190, 1500, -26, -38),
     "sink":     ("bubble",      0.564, 0.171,  95,  760, -27, -39),
-    "sink-2":   ("bubble",      1.371, 0.161,  95,  815, -27, -39),
+    "sink-2":   ("soft-bubble", 0.052, 0.164, 115,  970, -27, -39),
     "dive":     ("hydrophone",  1.695, 0.234, 145,  560, -26, -38),
     "dive-2":   ("hydrophone", 18.710, 0.226, 145,  590, -26, -38),
     "emerge":   ("water",       4.376, 0.192, 280, 3400, -26, -38),
-    "emerge-2": ("splash",      0.007, 0.186, 280, 3150, -26, -38),
+    "emerge-2": ("surface-splash", 0.609, 0.182, 235, 2650, -26, -38),
     "sonar":    ("sonar",       0.014, 0.225, 325, 1650, -28, -40),
 }
 
@@ -53,12 +61,22 @@ EDITS = {
 def read_source(name, cache):
     wav = cache / f"{name}.wav"
     if not wav.exists():
-        mp3 = cache / f"{name}.mp3"
-        if not mp3.exists():
-            with urlopen(PREVIEWS + SOURCES[name], timeout=30) as response:
-                mp3.write_bytes(response.read())
+        if name in WAVE_SOURCES:
+            filename, _, member = WAVE_SOURCES[name].partition("#")
+            with urlopen(GAME_AUDIO + filename, timeout=30) as response:
+                data = response.read()
+            if member:
+                with ZipFile(BytesIO(data)) as archive:
+                    data = archive.read(member)
+            raw = cache / f"{name}-original.wav"
+            raw.write_bytes(data)
+        else:
+            raw = cache / f"{name}.mp3"
+            if not raw.exists():
+                with urlopen(PREVIEWS + SOURCES[name], timeout=30) as response:
+                    raw.write_bytes(response.read())
         subprocess.run(["afconvert", "-f", "WAVE", "-d", f"LEI16@{RATE}", "-c", "1",
-                        str(mp3), str(wav)], check=True)
+                        str(raw), str(wav)], check=True)
     with wave.open(str(wav), "rb") as source:
         assert (source.getnchannels(), source.getsampwidth(), source.getframerate()) == (1, 2, RATE)
         count = source.getnframes()
@@ -104,6 +122,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     args.cache.mkdir(parents=True, exist_ok=True)
     SOUNDS.mkdir(exist_ok=True)
-    materials = {name: read_source(name, args.cache) for name in SOURCES}
+    materials = {name: read_source(name, args.cache) for name in SOURCES | WAVE_SOURCES}
     for name, (source, *settings) in EDITS.items():
         render(name, materials[source], *settings)

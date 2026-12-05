@@ -36,6 +36,18 @@ import Foundation
         func canReplace(_ playing: Cue) -> Bool {
             self != playing && priority >= playing.priority
         }
+
+        func reverses(_ previous: Cue) -> Bool {
+            switch (previous, self) {
+            case (.dive, .emerge), (.emerge, .dive),
+                 (.lift, .sink), (.sink, .lift),
+                 (.settle, .restore), (.drift, .restore),
+                 (.restore, .settle), (.restore, .drift):
+                return true
+            default:
+                return false
+            }
+        }
     }
 
     static let shared = SoundEffects()
@@ -68,6 +80,11 @@ import Foundation
         let now = ProcessInfo.processInfo.systemUptime
         let previous = lastPlayed[cue]
         guard previous.map({ now - $0.time >= cue.repeatDelay }) ?? true else { return }
+        // Give unrelated actions some space. Direction changes and higher-priority actions respond immediately.
+        if let latest = lastPlayed.max(by: { $0.value.time < $1.value.time }),
+           now - latest.value.time < 0.24,
+           cue.priority <= latest.key.priority,
+           !cue.reverses(latest.key) { return }
         let take = previous.map { ($0.take + 1) % cue.takeCount } ?? 0
         let name = take == 0 ? cue.rawValue : "\(cue.rawValue)-\(take + 1)"
         let playing = current.flatMap { $0.player.isPlaying ? $0 : nil }
