@@ -185,6 +185,7 @@ if [[ "$distribution" == true ]]; then
     appcast=(python3 "$script_dir/package/appcast.py" --sparkle-dir "$sparkle_dir"
              --account "${SUBMARINE_SPARKLE_KEY_ACCOUNT:-submarine}" --public-key "$SUBMARINE_SPARKLE_PUBLIC_KEY")
     if [[ "$test_distribution" == true ]]; then appcast+=(--test-key "$test_key" --test-feed "$test_feed"); fi
+    if [[ "$test_distribution" == false && -n "${SUBMARINE_SPARKLE_KEY_FILE:-}" ]]; then appcast+=(--key-file "$SUBMARINE_SPARKLE_KEY_FILE"); fi
 elif [[ "$bootstrap" == true || -n "$notes" ]]; then
     printf '\nBootstrap and signed release notes require a distribution build.\n' >&2
     exit 1
