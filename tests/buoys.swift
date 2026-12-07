@@ -914,32 +914,38 @@ import SpriteKit
         precondition(model.isCloudHidden(stormy.id), "Scrolling horizontally on a cloud must dismiss it")
         precondition(stormyNode.cloudWorldRect == nil, "Scroll-dismissed weather cloud must hide")
 
-        // 3. Shark discard + Undo mid-approach cancels the shark and restores the buoy cleanly.
-        model.requestDrift(extra.id)
-        advance(2)   // consumes pendingDrift and launches shark (unless reduce-motion is enabled on host)
-        precondition(!model.things.contains { $0.id == extra.id } && model.gone.first?.id == extra.id && model.gone.first?.how == .drifted)
-        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            advance(12)  // mid-approach
-            precondition(sharks().count == 1, "Discard must launch a shark toward the discarded item")
-        }
-        model.undo()
-        advance(8)
-        precondition(model.things.contains { $0.id == extra.id } && model.gone.isEmpty, "Undo mid-approach must restore the discarded item")
-        precondition(sharks().isEmpty, "Undo mid-approach must cancel and remove the active shark")
+        // 3–4. Discard, with and without Reduce Motion: Undo mid-animation cancels and restores cleanly,
+        // and a completed discard leaves no buoy, shark or orphaned node behind.
+        for quiet in [false, true] {
+            ocean.discardReduceMotion = quiet
+            func copies() -> Int { descendants(ocean).compactMap { $0 as? ThingNode }.filter { $0.id == extra.id }.count }
+            model.requestDrift(extra.id)
+            advance(2)   // consumes pendingDrift
+            precondition(!model.things.contains { $0.id == extra.id } && model.gone.first?.id == extra.id && model.gone.first?.how == .drifted)
+            advance(quiet ? 6 : 12)   // mid-approach / mid-fade
+            precondition(sharks().count == (quiet ? 0 : 1), quiet ? "Reduce Motion discard must not launch a shark" : "Discard must launch a shark toward the discarded item")
+            if quiet { precondition(copies() == 1 && live(extra.id)!.alpha < 1 && live(extra.id)!.alpha > 0, "Reduce Motion discard must fade on the scene clock") }
+            model.undo()
+            advance(8)
+            precondition(model.things.contains { $0.id == extra.id } && model.gone.isEmpty, "Undo mid-animation must restore the discarded item")
+            precondition(sharks().isEmpty, "Undo mid-approach must cancel and remove the active shark")
+            precondition(copies() == 1 && live(extra.id)!.alpha == 1, "Undo must leave exactly one fully visible buoy")
 
-        // 4. Full shark swallow completion removes prey and cleans up the shark node.
-        model.requestDrift(extra.id)
-        advance(2)
-        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            precondition(sharks().count == 1, "Second discard must launch a shark")
-            advance(30)  // mid-swallow (~0.50s)
-            advance(80)  // exit complete (> 1.24s)
-        } else {
-            advance(30)
+            model.requestDrift(extra.id)
+            advance(2)
+            if !quiet {
+                precondition(sharks().count == 1, "Second discard must launch a shark")
+                advance(30)  // mid-swallow (~0.50s)
+            }
+            advance(80)  // exit complete (> 1.24s) / fade complete (0.25s)
+            precondition(!model.things.contains { $0.id == extra.id } && model.gone.first?.how == .drifted)
+            precondition(copies() == 0 && sharks().isEmpty, "Discarded buoy and shark must both clean up after exit (reduceMotion: \(quiet))")
+            model.undo()
+            advance(8)
+            precondition(copies() == 1, "Undo after a finished discard must bring the buoy back once")
         }
-        precondition(!model.things.contains { $0.id == extra.id } && model.gone.first?.how == .drifted)
-        precondition(live(extra.id) == nil && sharks().isEmpty, "Swallowed buoy and shark must both clean up after exit")
-        print("PASS: weather clouds drag and scroll away cleanly, and shark discard swallows prey cleanly with mid-approach Undo")
+        ocean.discardReduceMotion = nil
+        print("PASS: weather clouds drag and scroll away cleanly, and discard cleans up with and without Reduce Motion, including mid-animation Undo")
     }
 
 }

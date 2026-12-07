@@ -351,6 +351,10 @@ final class SeaView: SKView {
     private let bird = Bird()
     private var carries: [(bird: Bird, lead: ThingNode, lower: ThingNode?)] = []
     private var sharks: [Shark] = []
+    /// A discard with Reduce Motion on: no shark, just a short fade on the scene clock, so Undo can cancel it.
+    private var quietDrifts: [(node: ThingNode, start: TimeInterval)] = []
+    /// Tests pin this to exercise both discard paths; nil follows the system setting.
+    var discardReduceMotion: Bool?
     /// Steel cradles, keyed by the lower buoy. They stand up under a held buoy before it's dropped, and fold away
     /// when a pair comes apart.
     private var rigs: [UUID: StackRig] = [:]
@@ -2336,9 +2340,8 @@ final class SeaView: SKView {
         seenArrivals.remove(node.id)
         forgetFloater(node.id)
         if hoveredID == node.id { hoveredID = nil }
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            node.run(.sequence([.fadeOut(withDuration: 0.25), .removeFromParent()]))
-            node.cloud.run(.sequence([.fadeOut(withDuration: 0.25), .removeFromParent()]))
+        if discardReduceMotion ?? NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            quietDrifts.append((node, clock))
             return
         }
         node.isHidden = false
@@ -2364,6 +2367,21 @@ final class SeaView: SKView {
             }
         }
         sharks.removeAll { $0.done }
+    }
+
+    private func updateQuietDrifts() {
+        guard !quietDrifts.isEmpty else { return }
+        quietDrifts.removeAll { entry in
+            let p = CGFloat((clock - entry.start) / 0.25)
+            guard p < 1 else {
+                entry.node.cloud.removeFromParent()
+                entry.node.removeFromParent()
+                return true
+            }
+            entry.node.alpha = 1 - max(0, p)
+            entry.node.cloud.alpha = min(entry.node.cloud.alpha, 1 - max(0, p))
+            return false
+        }
     }
 
     private func startCarry(_ node: ThingNode, from existingBird: Bird? = nil) {
@@ -3097,6 +3115,7 @@ final class SeaView: SKView {
         }
         updateBird(dt: dt)
         updateSharks()
+        updateQuietDrifts()
         updateBottle(dt: dt, layout: lay)
         if mode == .chart, let id = model.revealID {
             if !model.things.contains(where: { $0.id == id }) { model.revealID = nil }
@@ -3126,7 +3145,7 @@ final class SeaView: SKView {
         }
         let previewActive = mode == .chart && model.previewDaysOffset > 0.01
         let busy = clock - lastActive < 2.5 || grab != nil || cloudGrab != nil || !cloudDismissing.isEmpty || !cloudOffsets.isEmpty || camAnim != nil || abs(camV) > 2 || press > 1
-            || captureHere || bird.state != .away || bottleBird.state != .away || bottleGrab != nil || revealing != nil || !frightGlow.isEmpty || nerves.values.contains { switch $0 { case .noticing, .fleeing: return true; default: return false } } || !carries.isEmpty || !sharks.isEmpty || shakeAmount > 0.05
+            || captureHere || bird.state != .away || bottleBird.state != .away || bottleGrab != nil || revealing != nil || !frightGlow.isEmpty || nerves.values.contains { switch $0 { case .noticing, .fleeing: return true; default: return false } } || !carries.isEmpty || !sharks.isEmpty || !quietDrifts.isEmpty || shakeAmount > 0.05
             || waterSurface.isActive || thermoclineBand.isActive
             || sonarFX.isActive || planktonWake.isActive || abs(sub.vy) > 18 || previewActive
             || nodes.count < model.things.count
@@ -3272,6 +3291,12 @@ final class SeaView: SKView {
             shark.prey.cloud.removeFromParent()
             shark.prey.removeFromParent()
             shark.node.removeFromParent()
+            return true
+        }
+        quietDrifts.removeAll { entry in
+            guard ids.contains(entry.node.id) else { return false }
+            entry.node.cloud.removeFromParent()
+            entry.node.removeFromParent()
             return true
         }
         for (id, node) in nodes where !ids.contains(id) && !node.leaving {

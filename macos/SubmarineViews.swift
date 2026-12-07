@@ -861,6 +861,9 @@ struct RailKindSwitch: View {
 /// `HintLayer`), so nothing later in a stack can cover it and no scroll view can clip it.
 struct HintModifier: ViewModifier {
     let text: String
+    /// An optional coloured heading above the text (the Buoyancy bar names the band it's over).
+    var title: String? = nil
+    var titleColor: Color? = nil
     var suppressed: Bool = false
     var aboveClearance: CGFloat = 6
     @State private var hovering = false
@@ -917,14 +920,14 @@ struct HintModifier: ViewModifier {
                 shown = false
             }
             .anchorPreference(key: HintKey.self, value: .bounds) {
-                shown && !suppressed ? [HintKey.Item(text: text, bounds: $0, aboveClearance: aboveClearance)] : []
+                shown && !suppressed ? [HintKey.Item(text: text, title: title, titleColor: titleColor, bounds: $0, aboveClearance: aboveClearance)] : []
             }
-            .accessibilityHint(text)
+            .accessibilityHint(title.map { "\($0). \(text)" } ?? text)
     }
 }
 
 struct HintKey: PreferenceKey {
-    struct Item { let text: String; let bounds: Anchor<CGRect>; let aboveClearance: CGFloat }
+    struct Item { let text: String; var title: String? = nil; var titleColor: Color? = nil; let bounds: Anchor<CGRect>; let aboveClearance: CGFloat }
     static let defaultValue: [Item] = []
     static func reduce(value: inout [Item], nextValue: () -> [Item]) { value += nextValue() }
 }
@@ -941,9 +944,16 @@ struct HintLayer: ViewModifier {
                     let innerW = max(100, bubbleW - 20)
                     let x = min(max(12, r.minX), max(12, box.size.width - bubbleW - 12))
                     let below = r.maxY + 76 < box.size.height
-                    Text(item.text)
-                        .font(Ink.rounded(11, .medium)).foregroundStyle(Ink.ivory)
-                        .fixedSize(horizontal: false, vertical: true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        if let title = item.title {
+                            Text(title)
+                                .font(Ink.rounded(11, .semibold)).foregroundStyle(item.titleColor ?? Ink.ivory)
+                                .lineLimit(1)
+                        }
+                        Text(item.text)
+                            .font(Ink.rounded(11, .medium)).foregroundStyle(Ink.ivory)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                         .frame(width: innerW, alignment: .leading)
                         .padding(.horizontal, 10).padding(.vertical, 8)
                         .background(Ink.glass, in: RoundedRectangle(cornerRadius: 9))
@@ -960,8 +970,8 @@ struct HintLayer: ViewModifier {
 }
 
 extension View {
-    func hint(_ text: String, suppressed: Bool = false, aboveClearance: CGFloat = 6) -> some View {
-        modifier(HintModifier(text: text, suppressed: suppressed, aboveClearance: aboveClearance))
+    func hint(_ text: String, title: String? = nil, titleColor: Color? = nil, suppressed: Bool = false, aboveClearance: CGFloat = 6) -> some View {
+        modifier(HintModifier(text: text, title: title, titleColor: titleColor, suppressed: suppressed, aboveClearance: aboveClearance))
     }
 }
 
@@ -983,19 +993,23 @@ struct BuoyancyFader: View {
     var manualLead: Bool = false
     /// Ideas get one more step just above the Still Deep: the Floater band.
     var showFloater: Bool = false
-    /// Extra vertical clearance when a parent shows a micro-pill above the fader.
-    var hintAboveClearance: CGFloat = 6
+    /// Vertical clearance for a hint drawn above the fader; it has to clear the short label riding above the track.
+    var hintAboveClearance: CGFloat = 18
     var onInspect: ((String?, Color?) -> Void)? = nil
     var onPlacementEnded: ((Bool) -> Void)? = nil
     private let waterShare: CGFloat = 0.80
     @State private var dragBand: Int? = nil
     @State private var isDragging = false
     @State private var hoverX: CGFloat? = nil
+    /// Where the pointer is while dragging (it can run past the thumb's clamp); the short label follows it.
+    @State private var dragX: CGFloat? = nil
+    /// The band last pointed at. The hint keeps it through its short exit fade instead of flicking back to the general copy.
+    @State private var lastBand: Band? = nil
     /// For a creature with no date, the deep end of the track is two real sections you can aim at: the Still Deep,
     /// then the Floaters, each given its own share of the track. Everything else maps buoyancy straight along it.
     private var sections: Bool { showFloater && !hasDeadline }
     private static let stillEnd = 0.15, floaterEnd = 0.32
-    private static let stillTextTint = Color(red: 0.64, green: 0.78, blue: 0.96)
+    static let stillTextTint = Color(red: 0.64, green: 0.78, blue: 0.96)
     private func track(_ b: Double) -> Double {
         guard sections else { return b }
         let f = Sea.floaterBuoyancy, t = Sea.thermoclineBuoyancy
@@ -1010,13 +1024,25 @@ struct BuoyancyFader: View {
         if p <= Self.floaterEnd { return f + 0.0001 + (p - Self.stillEnd) / (Self.floaterEnd - Self.stillEnd) * (t - f - 0.0001) }
         return t + (p - Self.floaterEnd) / (1 - Self.floaterEnd) * (1 - t)
     }
-    private func bandReadout(atX x: CGFloat, water: CGFloat) -> (String, Color) {
-        if !allowSink { return ("Surface · due now", Ink.brass) }
-        if x > water + 3 { return ("Surface · now", Ink.brass) }
+    /// What a spot on the track means. `short` rides above the track with the pointer, `name` and `detail`
+    /// fill the hint below, and `readout` is the one-line form a parent can show beside the "Buoyancy" heading.
+    struct Band: Equatable {
+        let short: String
+        let name: String
+        let detail: String
+        let color: Color
+        var compact: String? = nil
+        var readout: String { compact ?? name }
+    }
+    private func band(atX x: CGFloat, water: CGFloat) -> Band {
+        if !allowSink { return Band(short: "Now", name: "Surface", detail: "Due now, so it stays up.", color: Ink.brass, compact: "Surface · due now") }
+        if x > water + 3 { return Band(short: "Now", name: "Surface", detail: "Stays up on the water right now.", color: Ink.brass, compact: "Surface · now") }
         let p = Double(min(1, max(0, (x - 4) / max(1, water - 8))))
         let b = buoyancy(atTrack: p)
         if hasDeadline {
-            if manualLead { return ("Manual surfacing · drag past line", Ink.dim) }
+            if manualLead {
+                return Band(short: "Manual", name: "Manual lead", detail: "Surfaces at the time you set. Drag past the line to float now.", color: Ink.dim)
+            }
             if hasTime, let due = deadline {
                 var sample = Thing(title: "")
                 sample.due = due
@@ -1024,21 +1050,26 @@ struct BuoyancyFader: View {
                 sample.created = created
                 let meta = DeadlineMeta(due: due, hasTime: true, leadMinutes: nil)
                 let mins = Sea.autoLeadMinutes(sample, meta: meta)
-                if mins == 0 { return ("At deadline", Ink.teal) }
-                return ("Surfaces \(Say.lead(mins, hasTime: true)) early", Ink.teal)
+                if mins == 0 { return Band(short: "Due", name: "At deadline", detail: "Surfaces right at its deadline.", color: Ink.teal) }
+                let lead = Say.gauge(Double(mins) / 1440)
+                return Band(short: lead, name: "Early lead", detail: "Surfaces \(Say.lead(mins, hasTime: true)) before its deadline.", color: Ink.teal,
+                            compact: "Surfaces \(Say.lead(mins, hasTime: true)) early")
             }
             let d = Int((14 * pow(b, 1.8)).rounded())
-            return (d == 0 ? "On the day" : "Surfaces \(d)d early", Ink.teal)
+            if d == 0 { return Band(short: "Due", name: "On the day", detail: "Surfaces the morning it's due.", color: Ink.teal) }
+            return Band(short: "\(d)d", name: "Early lead", detail: d == 1 ? "Surfaces the day before it's due." : "Surfaces \(d) days before it's due.", color: Ink.teal,
+                    compact: "Surfaces \(d)d early")
         }
         if b <= Sea.thermoclineBuoyancy {
             if showFloater && b > Sea.floaterBuoyancy {
-                return ("Floater · wanders up now & then", Ink.bloom)
+                return Band(short: "Float", name: "Floater", detail: "No clock — wanders up now and then for a look.", color: Ink.bloom)
             }
-            return ("Still Deep · waits down here", Self.stillTextTint)
+            return Band(short: "Still", name: "Still Deep", detail: "No clock — waits down here until you fetch it.", color: Self.stillTextTint)
         }
         let days = min(Sea.thermoclineDays - 0.01, Sea.riseDays(buoyancy: b))
-        let zone = Sea.zone(days: days).rawValue
-        return ("\(zone) · \(Say.span(days))", Ink.teal)
+        return Band(short: Say.gauge(days), name: Sea.zone(days: days).rawValue,
+                    detail: "Rises back to the surface \(Say.span(days)).", color: Ink.teal,
+                    compact: "\(Sea.zone(days: days).rawValue) · \(Say.span(days))")
     }
     private var hintCopy: String {
         if !allowSink { return "Due now, so it stays up." }
@@ -1162,6 +1193,23 @@ struct BuoyancyFader: View {
                 }
                 .frame(width: thumb, height: thumb)
                 .offset(x: x - thumb / 2, y: mid - thumb / 2)
+
+                // The pointer's spot in plain words (2d, 3w, Float, Still, Now), riding just above the track with the
+                // hover hairline, or with the thumb while dragging. Plain ivory text: no pill, no colour; the hint below names the band.
+                if let px = (isDragging ? dragX : hoverX), let label = lastBand?.short {
+                    let labelW: CGFloat = 44
+                    let along = isDragging ? x : (px <= water + 1 && allowSink ? min(max(4, px), water - 4) : pocketCenter)
+                    Text(label)
+                        .font(Ink.rounded(10, .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(Ink.ivory)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .frame(width: labelW)
+                        .offset(x: min(max(0, along - labelW / 2), w - labelW), y: -13)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
             }
             // Every part is placed with offsets, which don't size the stack: without this frame the hit area stopped at
             // the end of the track, and the thumb docked in the surface pocket couldn't be grabbed.
@@ -1172,8 +1220,9 @@ struct BuoyancyFader: View {
                 case .active(let loc):
                     hoverX = loc.x
                     if !isDragging {
-                        let info = bandReadout(atX: loc.x, water: water)
-                        onInspect?(info.0, info.1)
+                        let info = band(atX: loc.x, water: water)
+                        lastBand = info
+                        onInspect?(info.readout, info.color)
                     }
                 case .ended:
                     hoverX = nil
@@ -1184,8 +1233,10 @@ struct BuoyancyFader: View {
                 DragGesture(minimumDistance: 0)
                     .onChanged { v in
                         isDragging = true
-                        let info = bandReadout(atX: v.location.x, water: water)
-                        onInspect?(info.0, info.1)
+                        let info = band(atX: v.location.x, water: water)
+                        lastBand = info
+                        dragX = v.location.x
+                        onInspect?(info.readout, info.color)
                         let prevUp = dragOnSurface ?? surfaced
                         if onPlacementEnded != nil && startedOnSurface == nil {
                             startedOnSurface = prevUp
@@ -1219,16 +1270,21 @@ struct BuoyancyFader: View {
                             dragBand = nil
                         }
                     }
-                    .onEnded { _ in
+                    .onEnded { v in
                         isDragging = false
+                        dragX = nil
+                        // Hover events pause during a drag: pick up where the pointer was let go, not where it last hovered.
+                        let inside = v.location.x >= 0 && v.location.x <= w && v.location.y >= 0 && v.location.y <= geo.size.height
+                        hoverX = inside ? v.location.x : nil
                         if let startedOnSurface { onPlacementEnded?(startedOnSurface) }
                         startedOnSurface = nil
                         dragOnSurface = nil
                         dragInStill = nil
                         dragBand = nil
                         if let hx = hoverX {
-                            let info = bandReadout(atX: hx, water: water)
-                            onInspect?(info.0, info.1)
+                            let info = band(atX: hx, water: water)
+                            lastBand = info
+                            onInspect?(info.readout, info.color)
                         } else {
                             onInspect?(nil, nil)
                         }
@@ -1236,6 +1292,7 @@ struct BuoyancyFader: View {
             )
             .onDisappear {
                 isDragging = false
+                dragX = nil
                 hoverX = nil
                 onInspect?(nil, nil)
             }
@@ -1244,7 +1301,8 @@ struct BuoyancyFader: View {
         }
         .frame(width: width, height: 22)
         .frame(maxWidth: width == nil ? .infinity : nil)
-        .hint(hintCopy, suppressed: isDragging, aboveClearance: hintAboveClearance)
+        .hint(lastBand?.detail ?? hintCopy, title: lastBand?.name, titleColor: lastBand?.color,
+              suppressed: isDragging, aboveClearance: hintAboveClearance)
     }
 }
 
@@ -1363,7 +1421,6 @@ struct CapturePanel: View {
     @State private var dateBad = false
     @State private var showQuickPicks = false
     @State private var showTimePicks = false
-    @State private var inspectedBand: (text: String, color: Color)? = nil
     private enum Field { case title, description, date }
     @FocusState private var focusedField: Field?
     private var dateFocused: Bool { focusedField == .date }
@@ -1419,40 +1476,29 @@ struct CapturePanel: View {
 
             HStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 1) {
-                    ZStack(alignment: .leading) {
-                        if text.isEmpty {
-                            Text("Drop a task or creature…")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(Ink.dim.opacity(0.75))
-                                .allowsHitTesting(false)
-                        }
-                        TextField("", text: $text)
-                            .accessibilityLabel("Drop a task or creature")
-                            .textFieldStyle(.plain).font(.system(size: 15, weight: .semibold)).foregroundStyle(Ink.ivory)
-                            .focused($focusedField, equals: .title)
-                            .frame(height: 24)
-                            .onSubmit(drop)
-
-                            .onKeyPress(.escape, action: handleEscapeKey)
-                            .onKeyPress(.upArrow) { step(up: true); return .handled }
-                            .onKeyPress(.downArrow) { step(up: false); return .handled }
-                    }
-                    ZStack(alignment: .leading) {
-                        if detail.isEmpty {
-                            Text(Capture.isLongTitle(parsed.title) ? "Long title? Keep it short and put the rest here" : "Add a description")
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(Ink.dim.opacity(0.7))
-                                .allowsHitTesting(false)
-                        }
-                        TextField("", text: $detail)
-                            .accessibilityLabel("Description")
-                            .textFieldStyle(.plain).font(.system(size: 12.5)).foregroundStyle(Ink.ivory.opacity(0.78))
-                            .focused($focusedField, equals: .description)
-                            .frame(height: 20)
-                            .onSubmit(drop)
-
-                            .onKeyPress(.escape, action: handleEscapeKey)
-                    }
+                    // Native prompts, not a Text laid under an empty field: the field's own placeholder starts exactly where
+                    // typing does, so the caret sits just before it instead of cutting through its first letter.
+                    TextField("Drop a task or creature", text: $text,
+                              prompt: Text("Drop a task or creature…").foregroundStyle(Ink.dim.opacity(0.75)))
+                        .labelsHidden()
+                        .textFieldStyle(.plain).font(.system(size: 15, weight: .semibold)).foregroundStyle(Ink.ivory)
+                        .tint(Ink.brass)
+                        .focused($focusedField, equals: .title)
+                        .frame(height: 24)
+                        .onSubmit(drop)
+                        .onKeyPress(.escape, action: handleEscapeKey)
+                        .onKeyPress(.upArrow) { step(up: true); return .handled }
+                        .onKeyPress(.downArrow) { step(up: false); return .handled }
+                    TextField("Description", text: $detail,
+                              prompt: Text(Capture.isLongTitle(parsed.title) ? "Long title? Keep it short and put the rest here" : "Add a description")
+                                .foregroundStyle(Ink.dim.opacity(0.7)))
+                        .labelsHidden()
+                        .textFieldStyle(.plain).font(.system(size: 12.5)).foregroundStyle(Ink.ivory.opacity(0.78))
+                        .tint(Ink.brass)
+                        .focused($focusedField, equals: .description)
+                        .frame(height: 20)
+                        .onSubmit(drop)
+                        .onKeyPress(.escape, action: handleEscapeKey)
                 }
             }
             HStack(spacing: 8) {
@@ -1466,36 +1512,13 @@ struct CapturePanel: View {
                               hasTime: effectiveHasTime,
                               created: draftStamp,
                               manualLead: earlyDays != nil || leadMinutes != nil,
-                              showFloater: effectiveKind == .idea,
-                              hintAboveClearance: 24,
-                              onInspect: { text, color in
-                                  inspectedBand = text.map { ($0, color ?? Ink.teal) }
-                              })
-                .overlay(alignment: .top) {
-                    if let band = inspectedBand {
-                        HStack(spacing: 5) {
-                            Circle().fill(band.color).frame(width: 5, height: 5)
-                            Text(band.text)
-                                .font(Ink.rounded(10, .semibold))
-                                .foregroundStyle(band.color)
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 8).padding(.vertical, 3)
-                        .background(Ink.glass, in: Capsule())
-                        .overlay(Capsule().strokeBorder(band.color.opacity(0.32), lineWidth: 0.7))
-                        .shadow(color: .black.opacity(0.35), radius: 5, y: 2)
-                        .fixedSize()
-                        .offset(y: -21)
-                        .allowsHitTesting(false)
-                        .transition(.opacity)
-                    }
-                }
+                              showFloater: effectiveKind == .idea)
                 Button(up ? "Float" : "Sink", action: drop)
                     .buttonStyle(BevelButtonStyle(tint: up ? Ink.brass : Ink.teal, enabled: canDrop, height: 28))
                     .disabled(!canDrop)
                     .padding(.leading, 6)
             }
-            .padding(.top, 12)
+            .padding(.top, 16)   // room for the fader's short label riding above the track
             if let problem = model.problem {
                 Text(problem).font(Ink.rounded(10, .regular)).foregroundStyle(Ink.coral).padding(.top, 6)
             }
@@ -1713,18 +1736,12 @@ struct CapturePanel: View {
                     .frame(width: 22, height: 24).contentShape(Rectangle())
             }
             .buttonStyle(.plain).help("Pick a day from the month")
-            ZStack(alignment: .leading) {
-                if dateText.isEmpty {
-                    Text(dateFocused ? "fri 3pm, 2h…" : effectiveDue.map { Say.shortDeadline($0, hasTime: effectiveHasTime) } ?? "Deadline")
-                        .font(Ink.rounded(11.5, .semibold))
-                        .foregroundStyle(effectiveDue != nil && !dateFocused ? Ink.ivory : Ink.dim.opacity(0.8))
-                        .lineLimit(1)
-                        .allowsHitTesting(false)
-                        .transaction { $0.animation = nil }
-                }
-                TextField("", text: Binding(get: { dateText }, set: editDateText))
-                    .accessibilityLabel("Deadline")
+            TextField("Deadline", text: Binding(get: { dateText }, set: editDateText),
+                          prompt: Text(dateFocused ? "fri 3pm, 2h…" : effectiveDue.map { Say.shortDeadline($0, hasTime: effectiveHasTime) } ?? "Deadline")
+                            .foregroundStyle(effectiveDue != nil && !dateFocused ? Ink.ivory : Ink.dim.opacity(0.8)))
+                    .labelsHidden()
                     .textFieldStyle(.plain).font(Ink.rounded(11.5, .semibold)).foregroundStyle(Ink.ivory)
+                    .tint(Ink.brass)
                     .focused($focusedField, equals: .date)
                     .frame(height: 24)
                     .onSubmit {
@@ -1746,8 +1763,7 @@ struct CapturePanel: View {
                         }
                     }
                     .onKeyPress(.escape, action: handleEscapeKey)
-            }
-            .frame(width: dateTextWidth)
+                    .frame(width: dateTextWidth)
             if invalidDate {
                 Image(systemName: "exclamationmark").font(.system(size: 8.5, weight: .bold)).foregroundStyle(Ink.coral)
                     .accessibilityLabel("Deadline not recognized")
@@ -2638,6 +2654,7 @@ struct DiveSpec: View {
                         TextField("Locate in sea…", text: $model.sonarQuery)
                             .onSubmit { model.triggerSonarPing() }   // Return pings, same as the button
                             .textFieldStyle(.plain)
+                            .tint(Ink.brass)
                             .font(Ink.rounded(12, .medium))
                             .foregroundStyle(Ink.ivory)
                         if !model.sonarQuery.isEmpty {
@@ -2806,6 +2823,7 @@ struct DiveSpec: View {
                                 .textFieldStyle(.plain)
                                 .font(.system(size: 16, weight: .semibold))
                                 .foregroundStyle(Ink.ivory)
+                                .tint(Ink.brass)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .focused($titleFocused)
@@ -2815,6 +2833,7 @@ struct DiveSpec: View {
                                 .textFieldStyle(.plain)
                                 .font(Ink.rounded(12.5, .regular))
                                 .foregroundStyle(Ink.ivory.opacity(0.82))
+                                .tint(Ink.brass)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .focused($descriptionFocused)
@@ -2872,7 +2891,8 @@ struct DiveSpec: View {
                             Text("Buoyancy").font(Ink.rounded(11, .semibold)).foregroundStyle(Ink.dim)
                             Spacer(minLength: 4)
                             let bandLabel = inspectedBand?.text ?? buoyancyReadout(t, meta: meta, up: up)
-                            let bandColor = inspectedBand?.color ?? (up ? Ink.brass : Sea.isFloater(t) ? Ink.bloom : Ink.teal)
+                            let bandColor = inspectedBand?.color ?? (up ? Ink.brass : Sea.isFloater(t) ? Ink.bloom
+                                : Sea.isStill(t, meta: meta) ? BuoyancyFader.stillTextTint : Ink.teal)
                             Text(bandLabel)
                                 .font(Ink.rounded(11, .semibold))
                                 .foregroundStyle(bandColor)
@@ -2900,6 +2920,7 @@ struct DiveSpec: View {
                                           inspectedBand = text.map { ($0, color ?? Ink.teal) }
                                       },
                                       onPlacementEnded: { model.finishBuoyancyEdit(t.id, wasUp: $0) })
+                        .padding(.top, 12)   // room for the short label riding above the track
                     }
                     if t.kind == .task {
                         if let stack = model.buoyStacks.first(where: { $0.members.contains(t.id) }),
@@ -2924,16 +2945,19 @@ struct DiveSpec: View {
                     Text("Details").font(Ink.rounded(11, .semibold)).foregroundStyle(Ink.dim)
                     TextEditor(text: debouncedBinding(t, \.notes))
                         .font(.system(size: 12.5)).foregroundStyle(Ink.ivory).scrollContentBackground(.hidden)
+                        .tint(Ink.brass)
                         .padding(.horizontal, 6).padding(.vertical, 8)
                         .background(Ink.inset, in: RoundedRectangle(cornerRadius: 8))
                         .overlay(RoundedRectangle(cornerRadius: 8).stroke(Ink.hairline))
                         .frame(minHeight: 150, maxHeight: .infinity)
                         .overlay(alignment: .topLeading) {
                             if t.notes.isEmpty {
+                                // Typed text starts at 11 (6 padding + 5 line-fragment padding); the caret sits on that line, so the
+                                // prompt starts just past it instead of under it.
                                 Text("Jot thoughts, links, sketches…")
                                     .foregroundStyle(Ink.dim)
                                     .font(.system(size: 12.5))
-                                    .padding(.leading, 11)
+                                    .padding(.leading, 13)
                                     .padding(.top, 8)
                                     .allowsHitTesting(false)
                             }
