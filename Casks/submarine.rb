@@ -1,11 +1,12 @@
 cask "submarine" do
-  version "1.0.0"
-  sha256 "b87709a318d7e608ee8761540b495c47a5d16fb59f6029a30dd0f51218170d46"
+  version "1.0.2"
+  sha256 "d743d07fe9fc858ccee9eb2d08c31961e2a16635f8357dff6e876c6a74ab8a67"
 
   url "https://github.com/YasirKhan36/Submarine/releases/download/v#{version}/Submarine-v#{version}-macos-universal.zip"
   name "Submarine"
   desc "Menu-bar to-do list and idea keeper shaped like a small sea"
   homepage "https://github.com/YasirKhan36/Submarine"
+  auto_updates true
 
   depends_on macos: ">= :sonoma"
 
