@@ -47,12 +47,17 @@ Click the submarine in your menu bar whenever you want to glance at your sea.
 
 | Morning on the surface | Drop in with the calendar | Dive into the Still Deep |
 | :---: | :---: | :---: |
-| <img src="docs/images/demo-popup.png" alt="Submarine menu bar popup in daylight showing Ship v1.0 release under a raining storm cloud next to Call Mom in clear sky above the patrolling submarine" width="250"> | <img src="docs/images/demo-capture.png" alt="Submarine quick capture hatch open with Renew passport, the inline month calendar picking December 18, confirmed date badge, and Sink button" width="250"> | <img src="docs/images/demo-dive.png" alt="Submarine popup scrolled underwater at night showing Renew passport above the shimmering thermocline, the submarine headlamp beam, and glowing creature Kyoto photo zine in the Still Deep" width="250"> |
+| <img src="docs/images/demo-popup.png" alt="Submarine menu bar popup in daylight showing Ship v1.0 release under a raining storm cloud next to Call Mom in clear sky above the patrolling submarine" width="250"> | <img src="docs/images/demo-capture.png" alt="Submarine capture hatch for Renew passport with December 18 selected in the inline calendar, time presets, and the Sink button" width="250"> | <img src="docs/images/demo-dive.png" alt="Submarine popup scrolled underwater at night showing Renew passport above the shimmering thermocline, the submarine headlamp beam, and glowing creature Kyoto photo zine in the Still Deep" width="250"> |
 
 - **Drop something in:** Click the patrolling submarine inside the sea or press `N` to open its hatch. Type a short title, press `Tab` for the optional one-line description and again for the due date (`⇧Tab` moves back), or write `Title: description` inline. Use the controls (Task or Creature, `↑` / `↓` or the fader to adjust buoyancy, and the round gauge to toggle surfacing now vs. sinking), or type shorthand directly (`Rent due fri`, `~ pocket field recorder` for a creature, `Rent due fri !` to pin a dated item to the surface). Type a due date straight into the date field at the top right (`fri`, `dec 4th`, `3d`, `2w`, or with a time: `fri 3pm`, `in 2h`), pick Tomorrow, 3 days, 1 week or 1 month while it's empty, or click its calendar icon for the month. Once there's a date, the row for when it should surface unfolds underneath.
 - **Dive:** Scroll down in the popup. The surface pushes back briefly before letting you break under into Rising water and the Still Deep. Double-click any buoy or creature to open it in the full window, selected. To haul a deep item up, drag it onto the submarine.
 - **Stack two surfaced buoys** by lifting one over another and letting go; it drops into a steel cradle on the lower buoy. Both must be undated or due on the same day. Drag the bottom to move both, or the top to peel it off. The larger bird settles the pair with one Undo.
 - **Finish or let go:** Drag a task into the sky and hold until a seabird lands on it, then release to settle it. Drag anything off the side to discard it (a shark swims in to take it away). Either action shows a 6-second undo toast, and the item stays restorable for 30 days in **Recently settled**.
+
+| Capture and timing | Surface actions |
+| :---: | :---: |
+| <img src="docs/images/demo-timed.png" alt="Capture hatch with fri 3pm typed as the deadline for Send print proofs and the Surface before row expanded with minute and hour options" width="250"> | <img src="docs/images/demo-stack.png" alt="Pick up the film stacked on Mail photo prints in a steel cradle on the water's surface" width="250"> |
+| <img src="docs/images/demo-ruler.png" alt="Menu bar popup with the depth ruler set to Next 3 hours and three timed task buoys staggered beneath the surface" width="250"> | <img src="docs/images/demo-shark.png" alt="A shark swallowing the Compare camera bags buoy with the discard confirmation and Undo button below" width="250"> |
 
 ### The full window
 
@@ -61,14 +66,18 @@ Press `⌘O` or click the top-right button in the popup to open the full window.
 **Click any buoy or creature to inspect it.** Below, **Ship v1.0 release** is raining because it is due tomorrow, as Dive Spec shows. **Call Mom** floats right beside it under a clear golden sky with no deadline. Edit the title, its one-line description (shown under the title when you click the buoy) and longer Details, adjust buoyancy or lead time, sink it back down, or settle it directly from the panel.
 
 <p align="center">
-  <img src="docs/images/demo-inspect-storm.png" alt="Submarine full window at golden hour with Ship v1.0 release selected under its raining storm cloud next to clear-sky Call Mom, showing On the surface due tomorrow, notes, and Settle button in Dive Spec" width="780">
+  <img src="docs/images/demo-inspect-storm.png" alt="Submarine full window at golden hour with Ship v1.0 release selected under a raining storm cloud and Dive Spec showing Surface, due tomorrow, a release checklist, and a Settle button" width="780">
+</p>
+
+<p align="center">
+  <img src="docs/images/demo-buoyancy.png" alt="Buoyancy bar hovered in Dive Spec for Build cedar bookshelf, showing a white 1w label and a teal Twilight hint that explains the task resurfaces in a week" width="780">
 </p>
 
 **Find anything with Sonar, or scrub ahead in time.** Type a query in **Sonar** and press Return (or click the ping button) to sweep an acoustic pulse across the sea and highlight every matching buoy and creature across depth zones. Hold and drag **Tide Scrub** to preview what will have risen to the surface up to 90 days ahead; it springs back to Now when you let go.
 
 | Sonar find & acoustic ping | Tide Scrub (+21 days ahead) |
 | :---: | :---: |
-| <img src="docs/images/demo-sonar.png" alt="Submarine full window at night with Sonar searching kyoto, locking Book Kyoto flights and Kyoto photo zine as a glowing double sonar ring sweeps across the sea" width="390"> | <img src="docs/images/demo-tidescrub.png" alt="Submarine full window at golden hour with Tide Scrub held at +21d showing Book Kyoto flights under a storm cloud and Build cedar bookshelf risen to the surface" width="390"> |
+| <img src="docs/images/demo-sonar.png" alt="Submarine Sonar search for kyoto highlighting Book Kyoto flights and Kyoto photo zine across the thermocline as a double ring sweeps the sea" width="390"> | <img src="docs/images/demo-tidescrub.png" alt="Submarine full window at golden hour with Tide Scrub held at +21d showing Book Kyoto flights under a storm cloud and Build cedar bookshelf risen to the surface" width="390"> |
 
 The sidebar also holds **Tide Table** (a chronological list of what surfaces when), **Recently settled** (restore settled or discarded items within 30 days), **Connections**, and **Settings** (launch at login, sound effects, weather clouds, how far ahead the menu bar sea shows, tip and welcome replay, and a **Show** button to reveal your sea file in Finder).
 

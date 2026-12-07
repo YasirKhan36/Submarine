@@ -799,8 +799,16 @@ import SpriteKit
         advance(120)
         verifiesTarget(first)
         let ship = descendents(ocean).compactMap { $0 as? SubmarineNode }.first!
+        // The sub glides to a spot beside the buoy; where it starts depends on how the creatures happened to wander,
+        // so give it time to arrive instead of checking at a fixed frame (it may still be passing beneath the buoy).
+        func lensBehindTarget() -> Bool {
+            let t = ocean.headlampAim.point!, o = ship.bowLensWorld
+            return (t.x - o.x) * (ship.x < t.x ? 1 : -1) > 0
+        }
+        for _ in 0..<360 where !lensBehindTarget() { advance(1) }
+        verifiesTarget(first)
         let target = ocean.headlampAim.point!, origin = ship.bowLensWorld
-        precondition((target.x - origin.x) * (ship.x < target.x ? 1 : -1) > 0, "Buoy must be beyond the lens")
+        precondition(lensBehindTarget(), "Buoy must be beyond the lens")
         let expected = atan2(target.y - origin.y, target.x - origin.x)
         let error = ship.beamWorldAngle - expected
         precondition(abs(atan2(sin(error), cos(error))) < 0.35, "Beam failed to turn toward the buoy")
