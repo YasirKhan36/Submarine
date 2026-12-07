@@ -54,10 +54,11 @@ Click the submarine in your menu bar whenever you want to glance at your sea.
 - **Stack two surfaced buoys** by lifting one over another and letting go; it drops into a steel cradle on the lower buoy. Both must be undated or due on the same day. Drag the bottom to move both, or the top to peel it off. The larger bird settles the pair with one Undo.
 - **Finish or let go:** Drag a task into the sky and hold until a seabird lands on it, then release to settle it. Drag anything off the side to discard it (a shark swims in to take it away). Either action shows a 6-second undo toast, and the item stays restorable for 30 days in **Recently settled**.
 
-| Capture and timing | Surface actions |
+| Capture and gestures | Timing and surface actions |
 | :---: | :---: |
-| <img src="docs/images/demo-timed.png" alt="Capture hatch with fri 3pm typed as the deadline for Send print proofs and the Surface before row expanded with minute and hour options" width="250"> | <img src="docs/images/demo-stack.png" alt="Pick up the film stacked on Mail photo prints in a steel cradle on the water's surface" width="250"> |
-| <img src="docs/images/demo-ruler.png" alt="Menu bar popup with the depth ruler set to Next 3 hours and three timed task buoys staggered beneath the surface" width="250"> | <img src="docs/images/demo-shark.png" alt="A shark swallowing the Compare camera bags buoy with the discard confirmation and Undo button below" width="250"> |
+| <img src="docs/images/demo-timed.png" alt="Capture hatch with fri 3pm typed as the deadline for Send print proofs and the Surface before row expanded with minute and hour options" width="250"> | <img src="docs/images/demo-ruler.png" alt="Menu bar popup with the depth ruler set to Next 3 hours and three timed task buoys staggered beneath the surface" width="250"> |
+| <img src="docs/images/demo-pickup.png" alt="Pointer lifting the Call Mom task buoy above a splash and ripples on the water's surface" width="250"> | <img src="docs/images/demo-stack.png" alt="Pick up the film stacked on Mail photo prints in a steel cradle on the water's surface" width="250"> |
+| <img src="docs/images/demo-settle.png" alt="A seabird carrying the Call Mom buoy away with the Settled confirmation and Undo button below" width="250"> | <img src="docs/images/demo-shark.png" alt="A shark swallowing the Compare camera bags buoy with the discard confirmation and Undo button below" width="250"> |
 
 ### The full window
 
