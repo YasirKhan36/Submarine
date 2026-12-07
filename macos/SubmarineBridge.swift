@@ -159,7 +159,7 @@ final class MCPServer {
             let description = a["description"] as? String
             var descriptionSaved = false
             var preview = target
-            var nextMeta: DeadlineMeta? = existingMeta?.matches(target) == true ? existingMeta : nil
+            var nextMeta: DeadlineMeta? = existingMeta?.reconciled(with: target)
             if let b = a["buoyancy"] as? Double {
                 preview.buoyancy = min(1, max(0, b))
                 if preview.due == nil && !preview.pinned { preview.sunkAt = .now }
@@ -191,7 +191,7 @@ final class MCPServer {
             if let up = a["surface_now"] as? Bool {
                 if up { Sea.surface(&preview) } else { Sea.letSink(&preview, meta: &nextMeta) }
             }
-            let normalizedMeta = nextMeta?.matches(preview) == true ? nextMeta : nil
+            let normalizedMeta = nextMeta?.reconciled(with: preview)
             let metaChanged = normalizedMeta != existingMeta
             let updated: Thing
             do {

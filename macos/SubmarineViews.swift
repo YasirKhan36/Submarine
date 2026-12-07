@@ -361,8 +361,7 @@ import SwiftUI
     }
 
     func deadlineMeta(for thing: Thing) -> DeadlineMeta? {
-        guard let meta = deadlineMeta(for: thing.id), meta.matches(thing) else { return nil }
-        return meta
+        deadlineMeta(for: thing.id)?.reconciled(with: thing)
     }
 
     @discardableResult private func refreshDeadlines(notifyOnChange: Bool = false) -> Bool {
@@ -468,7 +467,7 @@ import SwiftUI
         var copy = current
         var copyMeta = currentMeta
         change(&copy, &copyMeta)
-        let normalizedMeta = copyMeta?.matches(copy) == true ? copyMeta : nil
+        let normalizedMeta = copyMeta?.reconciled(with: copy)
         guard copy != current || normalizedMeta != currentMeta else { return false }
         let metaChanged = normalizedMeta != currentMeta
         var changed = false
@@ -1390,11 +1389,8 @@ struct CapturePanel: View {
     }
     private var effectivePinned: Bool { keepUp || parsed.pinned }
     private var effectiveMeta: DeadlineMeta? {
-        guard let due = effectiveDue else { return nil }
-        if effectiveHasTime || leadMinutes != nil {
-            return DeadlineMeta(due: due, hasTime: effectiveHasTime, leadMinutes: leadMinutes)
-        }
-        return nil
+        guard let due = effectiveDue, effectiveHasTime else { return nil }
+        return DeadlineMeta(due: due, hasTime: true, leadMinutes: leadMinutes)
     }
     private var thing: Thing {
         var t = Thing(title: parsed.title.isEmpty ? "…" : parsed.title)
@@ -1600,6 +1596,7 @@ struct CapturePanel: View {
         .onChange(of: dateText) { publish() }
         .onChange(of: dateBad) { publish() }
         .onChange(of: hasTime) { publish() }
+        .onChange(of: effectiveHasTime) { _, timed in if !timed { leadMinutes = nil } }
         .onChange(of: leadMinutes) { publish() }
         .onChange(of: touched) { publish() }
         .onChange(of: thing) { publish() }
@@ -1636,15 +1633,21 @@ struct CapturePanel: View {
     }
 
     private func applyPresetTime(hour: Int?, minute: Int = 0) {
-        let base = effectiveDue ?? Date()
+        let cal = Calendar.current
+        let now = Date()
+        let base = effectiveDue ?? now
         if let hour {
-            let timed = Sea.deadline(on: base, hour: hour, minute: minute)
+            var timed = Sea.deadline(on: base, hour: hour, minute: minute, calendar: cal)
+            if cal.isDate(base, inSameDayAs: now) && timed <= now,
+               let tomorrow = cal.date(byAdding: .day, value: 1, to: base) {
+                timed = Sea.deadline(on: tomorrow, hour: hour, minute: minute, calendar: cal)
+            }
             setDue(timed, hasTime: true)
-            calendarMonth = max(.now, timed)
+            calendarMonth = max(now, timed)
         } else {
-            let eod = Sea.deadline(on: base)
+            let eod = Sea.deadline(on: base, calendar: cal)
             setDue(eod, hasTime: false)
-            calendarMonth = max(.now, eod)
+            calendarMonth = max(now, eod)
         }
         dateText = ""; dateBad = false; showQuickPicks = false
     }
@@ -3018,23 +3021,29 @@ struct DiveSpec: View {
                                 m = nil
                             }
                         } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain).foregroundStyle(Ink.dim)
-                            .help("Switch back to all-day (EOD)")
+                            .help("Switch back to all-day")
                     } else {
-                        Text("All day (EOD)").font(Ink.rounded(11.5, .medium)).foregroundStyle(Ink.dim)
+                        Text("All day").font(Ink.rounded(11.5, .medium)).foregroundStyle(Ink.dim)
                         Spacer()
                         Button("+ Add time") {
                             model.updateWithDeadline(t.id) { thing, m in
                                 let cal = Calendar.current
                                 let base = thing.due ?? due
                                 let now = Date()
-                                let defaultHour: Int
+                                let timed: Date
                                 if cal.isDate(base, inSameDayAs: now) {
                                     let nextH = cal.component(.hour, from: now) + 1
-                                    defaultHour = min(23, max(9, nextH))
+                                    if nextH < 24 {
+                                        timed = Sea.deadline(on: base, hour: max(9, nextH), minute: 0, calendar: cal)
+                                    } else if cal.component(.minute, from: now) < 55 {
+                                        timed = Sea.deadline(on: base, hour: 23, minute: 55, calendar: cal)
+                                    } else {
+                                        let tomorrow = cal.date(byAdding: .day, value: 1, to: base) ?? base.addingTimeInterval(86_400)
+                                        timed = Sea.deadline(on: tomorrow, hour: 9, minute: 0, calendar: cal)
+                                    }
                                 } else {
-                                    defaultHour = 17
+                                    timed = Sea.deadline(on: base, hour: 17, minute: 0, calendar: cal)
                                 }
-                                let timed = Sea.deadline(on: base, hour: defaultHour, minute: 0)
                                 thing.due = timed
                                 m = DeadlineMeta(due: timed, hasTime: true, leadMinutes: nil)
                             }
@@ -3045,23 +3054,26 @@ struct DiveSpec: View {
                     }
                 }
                 HStack {
-                    if hasTime {
+                    if hasTime || meta?.leadMinutes != nil {
                         let currentMins = Sea.leadMinutes(t, meta: meta)
                         let currentIdx = Self.timedLeadStops.enumerated().min(by: { abs($0.element - currentMins) < abs($1.element - currentMins) })?.offset ?? 0
                         Stepper(value: Binding(get: { currentIdx }, set: { idx in
                             let mins = Self.timedLeadStops[min(Self.timedLeadStops.count - 1, max(0, idx))]
                             model.updateWithDeadline(t.id) { thing, m in
                                 guard let d = thing.due else { return }
+                                let keepTime = Sea.hasTime(thing, meta: m)
                                 if mins >= 1440 && mins % 1440 == 0 {
                                     thing.earlyDays = mins / 1440
-                                    m = DeadlineMeta(due: d, hasTime: true, leadMinutes: nil)
+                                    m = keepTime ? DeadlineMeta(due: d, hasTime: true, leadMinutes: nil) : nil
                                 } else {
                                     thing.earlyDays = nil
-                                    m = DeadlineMeta(due: d, hasTime: true, leadMinutes: mins)
+                                    m = DeadlineMeta(due: d, hasTime: keepTime, leadMinutes: mins)
                                 }
                             }
                         }), in: 0...(Self.timedLeadStops.count - 1)) {
-                            Text(currentMins == 0 ? "Surface at deadline" : "Surface \(Say.lead(currentMins, hasTime: true)) early")
+                            Text(currentMins == 0
+                                 ? (hasTime ? "Surface at deadline" : "Surface at EOD")
+                                 : "Surface \(Say.lead(currentMins, hasTime: true)) early")
                                 .font(Ink.rounded(11.5, .medium))
                                 .foregroundStyle(Ink.ivory)
                         }

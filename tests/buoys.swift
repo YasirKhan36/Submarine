@@ -174,14 +174,32 @@ import SpriteKit
         }
         precondition(abs(Sea.depth(days: 1.0) - Sea.oneDayDepth) < 1e-9)
 
-        // Date-only deadline stores EOD (23:59:59) but day-based surfacing anchors to start-of-day.
-        let eodToday = Sea.deadline(on: ref, calendar: cal)
-        let eodComps = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: eodToday)
-        precondition(eodComps.hour == 23 && eodComps.minute == 59 && eodComps.second == 59, "Expected EOD 23:59:59, got \(eodComps)")
+        // Date-only deadline stores 17:00 local (v1.0.0 timezone tolerance), derives EOD (23:59:59) for countdowns,
+        // and surfaces at morning 09:00 local (so notifications and calendar alarms never fire at midnight).
+        let dateOnlyToday = Sea.deadline(on: ref, calendar: cal)
+        let storedComps = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: dateOnlyToday)
+        precondition(storedComps.hour == 17 && storedComps.minute == 0 && storedComps.second == 0, "Expected 17:00 storage, got \(storedComps)")
+        // Moving eastward by +1h (London -> Paris) must keep a date-only deadline on the exact same calendar day.
+        var london = Calendar(identifier: .gregorian); london.timeZone = TimeZone(identifier: "Europe/London")!
+        var paris = Calendar(identifier: .gregorian); paris.timeZone = TimeZone(identifier: "Europe/Paris")!
+        let londonDay = london.date(from: DateComponents(year: 2026, month: 12, day: 11, hour: 12, minute: 0))!
+        let londonDue = Sea.deadline(on: londonDay, calendar: london)
+        precondition(paris.component(.day, from: londonDue) == 11, "Eastward timezone shift must not push date-only deadline to next day")
         var onDay = Thing(title: "Pay rent")
-        onDay.due = eodToday; onDay.earlyDays = 0; onDay.pinned = false
-        precondition(Sea.isUp(onDay, now: ref, calendar: cal), "Date-only 'On day' must surface in the morning, not 23:59:59")
+        onDay.due = dateOnlyToday; onDay.earlyDays = 0; onDay.pinned = false
+        let onDaySurfaces = cal.dateComponents([.hour, .minute, .second], from: Sea.surfacesAt(onDay, calendar: cal))
+        precondition(onDaySurfaces.hour == 9 && onDaySurfaces.minute == 0 && onDaySurfaces.second == 0, "Expected 09:00 morning surface, got \(onDaySurfaces)")
+        precondition(Sea.isUp(onDay, now: ref, calendar: cal), "Date-only 'On day' must surface by 10am (09:00 anchor)")
         precondition(!Sea.canSink(onDay, now: ref, calendar: cal), "Date-only task due today stays on the surface")
+        // Date-only countdown derives EOD (23:59:59) so at 10:00am ~14 hours remain (not 7 hours to 17:00).
+        let hoursLeftToday = (Sea.daysUntilDue(onDay, now: ref, calendar: cal) ?? 0) * 24
+        precondition(hoursLeftToday > 13.9 && hoursLeftToday < 14.1, "Expected EOD countdown (~14h from 10am), got \(hoursLeftToday)")
+        // Date-only task due Friday with earlyDays=1 surfaces Thursday at 09:00:00 (not midnight).
+        var dueFriday = Thing(title: "Submit report")
+        dueFriday.due = Sea.deadline(on: cal.date(byAdding: .day, value: 4, to: ref)!, calendar: cal)
+        dueFriday.earlyDays = 1; dueFriday.pinned = false
+        let friSurfaceComps = cal.dateComponents([.day, .hour, .minute, .second], from: Sea.surfacesAt(dueFriday, calendar: cal))
+        precondition(friSurfaceComps.day == 18 && friSurfaceComps.hour == 9 && friSurfaceComps.minute == 0, "Expected 09:00 morning anchor, got \(friSurfaceComps)")
 
         // Timed deadline later today can sink below the surface and resurface at its sub-day lead.
         let todayFivePM = Sea.deadline(on: ref, hour: 17, minute: 0, calendar: cal)
@@ -227,11 +245,13 @@ import SpriteKit
         try store.transact(beforeWrite: store.deadlineWrite(savedMeta, for: timed.id)) { $0.add(timed) }
         let loadedDeadlines = try store.readDeadlines()
         precondition(loadedDeadlines[timed.id] == savedMeta)
-        // Simulated v1.0.0 writer setting earlyDays directly must invalidate a conflicting sidecar leadMinutes.
+        // Simulated v1.0.0 writer setting earlyDays directly must clear only the stale leadMinutes while preserving hasTime.
         try store.transact { $0.update(timed.id) { $0.earlyDays = 3 } }
         let afterOldLeadEdit = try store.readDeadlines()
-        precondition(afterOldLeadEdit[timed.id] == nil, "v1.0.0 earlyDays edit must invalidate conflicting sidecar leadMinutes")
+        precondition(afterOldLeadEdit[timed.id] == DeadlineMeta(due: todayFivePM, hasTime: true, leadMinutes: nil),
+                     "v1.0.0 earlyDays edit must clear stale leadMinutes while keeping hasTime: \(String(describing: afterOldLeadEdit[timed.id]))")
         let reloadedTimed = try store.load().first { $0.id == timed.id }!
+        precondition(Sea.hasTime(reloadedTimed, meta: afterOldLeadEdit[timed.id]))
         precondition(Sea.leadMinutes(reloadedTimed, meta: afterOldLeadEdit[timed.id]) == 3 * 1440)
         // Restore timed sidecar (clearing earlyDays) and verify changing due also reconciles it.
         try store.transact(beforeWrite: store.deadlineWrite(savedMeta, for: timed.id)) { $0.update(timed.id) { $0.earlyDays = nil } }
@@ -862,10 +882,25 @@ import SpriteKit
         precondition(model.isCloudHidden(stormy.id), "Dragging a cloud away must hide it for that task")
         precondition(stormyNode.cloudWorldRect == nil, "Dismissed weather cloud must disappear from the scene")
 
-        // 2. Restore the cloud and dismiss it with horizontal two-finger scroll over the cloud.
+        // 2. Restore the cloud: a slightly slanted downward scroll over the cloud must NOT hijack/hide it (still dives),
+        // while a dominant horizontal two-finger swipe dismisses it cleanly.
         model.setCloudsHidden(false, for: [stormy.id])
         advance(12)
         let rect2 = stormyNode.cloudWorldRect!
+        send(.mouseMoved, rect2.midX, rect2.midY)
+        for i in 0..<8 {
+            if let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: -24, wheel2: 2, wheel3: 0) {
+                cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+                cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: i == 0 ? 1 : 2)
+                if let ev = NSEvent(cgEvent: cg) { ocean.scroll(ev) }
+            }
+            advance(1)
+        }
+        advance(8)
+        precondition(!model.isCloudHidden(stormy.id) && stormyNode.cloudWorldRect != nil,
+                     "Slightly slanted downward scroll over a cloud must not hide it")
+        // Reset surface scroll pressure, then swipe horizontally to dismiss the cloud.
+        advance(40)
         send(.mouseMoved, rect2.midX, rect2.midY)
         for i in 0..<6 {
             if let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: 0, wheel2: 18, wheel3: 0) {

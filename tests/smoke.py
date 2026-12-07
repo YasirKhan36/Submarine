@@ -106,8 +106,8 @@ def main(executable, home):
     assert rows["Rent"].get("hasTime") is False, rows["Rent"]
     rent_due = local_due_dt(rows["Rent"])
     today = datetime.now().astimezone().date()
-    assert rent_due.date() == today + timedelta(days=1) and rent_due.hour == 23 and rent_due.minute == 59, rent_due
-    print("PASS: 'due tomorrow' is parsed out of the title, stored at EOD (23:59), rains at any hour, and always says 'due tomorrow'")
+    assert rent_due.date() == today + timedelta(days=1) and rent_due.hour == 17 and rent_due.minute == 0, rent_due
+    print("PASS: 'due tomorrow' is parsed out of the title, stored at 17:00 local for timezone safety, rains at any hour, and always says 'due tomorrow'")
 
     # Optional clock time + sub-day lead time via deadlines.json sidecar (keeps sea.json clean for v1.0.0 writers)
     assert run(executable, home, "--add", "Call dentist due tomorrow 3pm", "--early", "2h").returncode == 0

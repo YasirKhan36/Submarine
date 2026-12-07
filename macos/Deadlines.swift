@@ -15,8 +15,17 @@ struct DeadlineMeta: Codable, Equatable {
 
     func matches(_ thing: Thing) -> Bool {
         guard let thingDue = thing.due else { return false }
-        guard leadMinutes == nil || thing.earlyDays == nil else { return false }
         return abs(thingDue.timeIntervalSince(due)) < 1.5
+    }
+
+    /// Reconciles sidecar metadata against `thing`. If an older v1.0.0 writer set `thing.earlyDays` directly while a
+    /// sub-day `leadMinutes` existed, clear only the stale `leadMinutes` so `hasTime` is preserved.
+    func reconciled(with thing: Thing) -> DeadlineMeta? {
+        guard matches(thing) else { return nil }
+        if leadMinutes != nil && thing.earlyDays != nil {
+            return hasTime ? DeadlineMeta(due: due, hasTime: true, leadMinutes: nil) : nil
+        }
+        return self
     }
 }
 
@@ -31,11 +40,17 @@ extension Store {
             var byID: [UUID: Thing] = [:]
             for t in file.things { byID[t.id] = t }
             for g in file.gone where byID[g.id] == nil { byID[g.id] = g.thing }
-            let valid = saved.filter { id, meta in
-                guard let thing = byID[id] else { return false }
-                return meta.matches(thing)
+            var valid: [UUID: DeadlineMeta] = [:]
+            var changed = false
+            for (id, meta) in saved {
+                guard let thing = byID[id], let next = meta.reconciled(with: thing) else {
+                    changed = true
+                    continue
+                }
+                valid[id] = next
+                if next != meta { changed = true }
             }
-            if valid.count != saved.count { try saveDeadlines(valid) }
+            if changed { try saveDeadlines(valid) }
             return valid
         }
     }

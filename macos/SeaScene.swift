@@ -1468,8 +1468,12 @@ final class SeaView: SKView {
             if let target {
                 let sx = event.scrollingDeltaX * (event.hasPreciseScrollingDeltas ? 1.5 : 22)
                 let sy = event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 1.2 : 18)
-                // Two-finger horizontal swipe (either way) or upward scroll blows the storm cloud away; downward scroll still dives.
-                if abs(sx) > 0.5 || (sy > 0.5 && camY <= 4) {
+                let rawX = abs(event.scrollingDeltaX), rawY = abs(event.scrollingDeltaY)
+                // Only hijack scroll over a cloud when horizontal motion dominates (or upward motion at the surface);
+                // a downward or slightly slanted downward scroll continues diving the sea.
+                let horizontalSwipe = abs(sx) > 0.5 && rawX > rawY
+                let upwardSwipe = sy > 0.5 && camY <= 4 && rawY >= rawX
+                if horizontalSwipe || upwardSwipe {
                     lastActive = clock
                     activeCloudScroll = (target.id, target.members, clock + 0.35)
                     var off = cloudOffsets[target.id] ?? .zero
@@ -1483,6 +1487,8 @@ final class SeaView: SKView {
                         dismissCloud(id: target.id, members: target.members, velocity: CGVector(dx: dirX * 280, dy: -60))
                     }
                     return
+                } else if rawY > rawX && sy < -0.5 {
+                    activeCloudScroll = nil
                 }
             }
             if event.phase == .began { activeCloudScroll = nil }

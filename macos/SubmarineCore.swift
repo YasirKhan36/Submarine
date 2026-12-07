@@ -100,8 +100,7 @@ enum Sea {
 
     /// Whether a thing has an explicit clock-time deadline via its validated sidecar metadata.
     static func hasTime(_ thing: Thing, meta: DeadlineMeta? = nil) -> Bool {
-        guard let meta, meta.matches(thing) else { return false }
-        return meta.hasTime
+        meta?.reconciled(with: thing)?.hasTime == true
     }
 
     /// Automatic lead time in minutes when neither `meta.leadMinutes` nor `thing.earlyDays` is set.
@@ -123,7 +122,7 @@ enum Sea {
 
     /// How early a dated thing surfaces in minutes (explicit `leadMinutes`, explicit `earlyDays`, or buoyancy default).
     static func leadMinutes(_ thing: Thing, meta: DeadlineMeta? = nil) -> Int {
-        if let meta, meta.matches(thing), let mins = meta.leadMinutes { return max(0, mins) }
+        if let active = meta?.reconciled(with: thing), let mins = active.leadMinutes { return max(0, mins) }
         if let early = thing.earlyDays { return max(0, early) * 1440 }
         return autoLeadMinutes(thing, meta: meta)
     }
@@ -131,21 +130,38 @@ enum Sea {
     /// The natural stops for stepping with the arrow keys (days; 0 = the surface, now; infinity = the Still Deep).
     static let stops: [Double] = [.infinity, 60, 30, 14, 7, 3, 1, 0]
 
+    /// Morning surfacing anchor (09:00 local) for date-only deadlines so notifications and calendar alarms
+    /// fire at the start of the day rather than at midnight (00:00) or end-of-day (23:59).
+    static let dateOnlySurfaceHour = 9
+    static func surfaceAnchor(for due: Date, calendar: Calendar = .current) -> Date {
+        let dayStart = calendar.startOfDay(for: due)
+        return calendar.date(bySettingHour: dateOnlySurfaceHour, minute: 0, second: 0, of: dayStart)
+            ?? dayStart.addingTimeInterval(Double(dateOnlySurfaceHour) * 3600)
+    }
+
+    /// End of the local calendar day (23:59:59, DST-safe), derived on read for date-only countdowns.
+    static func endOfDay(for date: Date, calendar: Calendar = .current) -> Date {
+        let start = calendar.startOfDay(for: date)
+        if let next = calendar.date(byAdding: .day, value: 1, to: start) {
+            return next.addingTimeInterval(-1)
+        }
+        return calendar.date(bySettingHour: 23, minute: 59, second: 59, of: start) ?? start.addingTimeInterval(86_399)
+    }
+
     static func surfacesAt(_ thing: Thing, meta: DeadlineMeta? = nil, calendar: Calendar = .current) -> Date {
         if let due = thing.due {
-            let active = meta?.matches(thing) == true ? meta : nil
+            let active = meta?.reconciled(with: thing)
             if let mins = active?.leadMinutes {
-                return due.addingTimeInterval(-Double(max(0, mins)) * 60)
+                let target = active?.hasTime == true ? due : endOfDay(for: due, calendar: calendar)
+                return target.addingTimeInterval(-Double(max(0, mins)) * 60)
             }
             if active?.hasTime == true {
                 return due.addingTimeInterval(-Double(leadMinutes(thing, meta: active)) * 60)
             }
-            // Date-only deadlines end at EOD (23:59:59) for hourly countdowns, but day-based surfacing anchors
-            // to start-of-day so "On day" (0d) surfaces in the morning rather than at 23:59:59.
             let days = leadDays(thing)
-            let dayStart = calendar.startOfDay(for: due)
-            return calendar.date(byAdding: .day, value: -days, to: dayStart)
-                ?? dayStart.addingTimeInterval(-Double(days) * 86_400)
+            let anchor = surfaceAnchor(for: due, calendar: calendar)
+            return calendar.date(byAdding: .day, value: -days, to: anchor)
+                ?? anchor.addingTimeInterval(-Double(days) * 86_400)
         }
         let rise = riseDays(buoyancy: thing.buoyancy)
         return rise.isFinite ? thing.sunkAt.addingTimeInterval(rise * 86_400) : .distantFuture
@@ -179,22 +195,20 @@ enum Sea {
         isUp(thing, meta: meta, now: now, calendar: calendar) ? 0 : max(0, surfacesAt(thing, meta: meta, calendar: calendar).timeIntervalSince(now) / 86_400)
     }
 
-    static func daysUntilDue(_ thing: Thing, now: Date = .now) -> Double? {
-        thing.due.map { $0.timeIntervalSince(now) / 86_400 }
+    static func daysUntilDue(_ thing: Thing, meta: DeadlineMeta? = nil, now: Date = .now, calendar: Calendar = .current) -> Double? {
+        guard let due = thing.due else { return nil }
+        let effective = hasTime(thing, meta: meta) ? due : endOfDay(for: due, calendar: calendar)
+        return effective.timeIntervalSince(now) / 86_400
     }
 
     static func calendarDays(from start: Date, to end: Date, calendar: Calendar = .current) -> Int {
         calendar.dateComponents([.day], from: calendar.startOfDay(for: start), to: calendar.startOfDay(for: end)).day ?? 0
     }
 
-    /// Date-only deadlines end at the close of that calendar day (23:59:59 local) so hourly countdowns
-    /// reflect remaining time to EOD by the user's system clock.
+    /// Date-only deadlines store 17:00 local (matching v1.0.0) so moderate eastward/westward time-zone travel
+    /// keeps them on the same calendar day; end-of-day countdowns are derived via `endOfDay(for:)` on read.
     static func deadline(on date: Date, calendar: Calendar = .current) -> Date {
-        let start = calendar.startOfDay(for: date)
-        if let next = calendar.date(byAdding: .day, value: 1, to: start) {
-            return next.addingTimeInterval(-1)
-        }
-        return calendar.date(bySettingHour: 23, minute: 59, second: 59, of: start) ?? start.addingTimeInterval(86_399)
+        deadline(on: date, hour: 17, minute: 0, calendar: calendar)
     }
 
     /// Timed deadline on a specific calendar date and local clock time.
@@ -259,8 +273,8 @@ enum Sea {
     }
 
     /// How close a deadline is, 0 (far) ... 1 (due within a day). Drives the weather above a buoy.
-    static func storm(_ thing: Thing, now: Date = .now) -> Double? {
-        guard let days = daysUntilDue(thing, now: now) else { return nil }
+    static func storm(_ thing: Thing, meta: DeadlineMeta? = nil, now: Date = .now) -> Double? {
+        guard let days = daysUntilDue(thing, meta: meta, now: now) else { return nil }
         return min(1, max(0, 1 - (days - 1) / 9))
     }
 
@@ -281,7 +295,7 @@ enum Sea {
     static func canSink(_ thing: Thing, meta: DeadlineMeta? = nil, now: Date = .now, calendar: Calendar = .current) -> Bool {
         guard let due = thing.due else { return true }
         if hasTime(thing, meta: meta) { return due > now }
-        return calendarDays(from: now, to: due, calendar: calendar) > 0 && due > now
+        return calendarDays(from: now, to: due, calendar: calendar) > 0
     }
 
     // MARK: Y -> X. Moving a thing never stores a position; it rewrites the answer that would put it there.
@@ -298,7 +312,7 @@ enum Sea {
         if let due = thing.due {
             let target = thermoclineDays * pow(12, min(1, (f - 1) / (mooringEnd - 1)))
             let targetDate = now.addingTimeInterval(target * 86_400)
-            let anchor = hasTime(thing, meta: meta) ? due : calendar.startOfDay(for: due)
+            let anchor = hasTime(thing, meta: meta) ? due : surfaceAnchor(for: due, calendar: calendar)
             thing.earlyDays = max(0, Int((anchor.timeIntervalSince(targetDate) / 86_400).rounded()))
             if hasTime(thing, meta: meta) {
                 meta = DeadlineMeta(due: due, hasTime: true, leadMinutes: nil)
@@ -332,7 +346,7 @@ enum Sea {
                     meta = DeadlineMeta(due: due, hasTime: true, leadMinutes: nil)
                 }
             } else {
-                let dayAnchor = calendar.startOfDay(for: due)
+                let dayAnchor = surfaceAnchor(for: due, calendar: calendar)
                 thing.earlyDays = max(0, Int((dayAnchor.timeIntervalSince(targetDate) / 86_400).rounded()))
                 meta = nil
             }
@@ -377,10 +391,10 @@ enum Sea {
                 meta = DeadlineMeta(due: due, hasTime: true, leadMinutes: nextMins)
             } else {
                 let calDays = calendarDays(from: now, to: due, calendar: calendar)
-                let dayStart = calendar.startOfDay(for: due)
+                let dayAnchor = surfaceAnchor(for: due, calendar: calendar)
                 var early = min(max(0, leadDays(thing) - 1), max(0, calDays - 1))
                 while early > 0 {
-                    let s = calendar.date(byAdding: .day, value: -early, to: dayStart) ?? dayStart.addingTimeInterval(-Double(early) * 86_400)
+                    let s = calendar.date(byAdding: .day, value: -early, to: dayAnchor) ?? dayAnchor.addingTimeInterval(-Double(early) * 86_400)
                     if now < s { break }
                     early -= 1
                 }
