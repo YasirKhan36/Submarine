@@ -72,6 +72,12 @@ import SwiftUI
         var draftID: UUID; var draftStamp: Date
     }
     var captureState: CaptureState?
+    var hasCaptureInput: Bool {
+        guard captureOpen, let state = captureState else { return false }
+        return [state.text, state.detail, state.dateText].contains {
+            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
     @Published var captureOwner: SeaScene.Mode = .popup
     @Published var captureOpen = false {
         didSet {
@@ -468,6 +474,7 @@ import SwiftUI
         guard changeStack({ receipt = try store.settleBuoyStack(drag) }), let receipt else { return false }
         if let selectedID, drag.stack.members.contains(selectedID) { self.selectedID = nil }
         showUndo(LastGone(thing: drag.bottom, how: .settled, stack: receipt, rider: drag.top))
+        if popupVisible || windowVisible { SoundEffects.shared.play(.settle) }
         NotificationCenter.default.post(name: Tips.didSettle, object: nil)
         return true
     }
@@ -1067,11 +1074,11 @@ struct CapturePanel: View {
     @State private var calendarMonth = Date()
     @State private var dateText = ""
     @State private var dateBad = false
-    @FocusState private var focused: Bool
-    @FocusState private var dateFocused: Bool
+    private enum Field { case title, description, date }
+    @FocusState private var focusedField: Field?
+    private var dateFocused: Bool { focusedField == .date }
     /// The one-line description, typed on the line under the title.
     @State private var detail = ""
-    @FocusState private var detailFocused: Bool
     /// Parsed once per edit, not on every property read (parsing builds dates).
     @State private var parsed = Capture.parse("")
     @State private var inlineDue: Capture.InlineDue?
@@ -1123,14 +1130,10 @@ struct CapturePanel: View {
                         TextField("", text: $text)
                             .accessibilityLabel("Drop a task or creature")
                             .textFieldStyle(.plain).font(.system(size: 15, weight: .semibold)).foregroundStyle(Ink.ivory)
-                            .focused($focused)
+                            .focused($focusedField, equals: .title)
                             .frame(height: 24)
                             .onSubmit(drop)
-                            .onKeyPress(keys: [.tab]) { press in
-                                guard press.modifiers.isEmpty else { return .ignored }
-                                detailFocused = true
-                                return .handled
-                            }
+
                             .onKeyPress(.escape, action: handleEscapeKey)
                             .onKeyPress(.upArrow) { step(up: true); return .handled }
                             .onKeyPress(.downArrow) { step(up: false); return .handled }
@@ -1145,17 +1148,10 @@ struct CapturePanel: View {
                         TextField("", text: $detail)
                             .accessibilityLabel("Description")
                             .textFieldStyle(.plain).font(.system(size: 12.5)).foregroundStyle(Ink.ivory.opacity(0.78))
-                            .focused($detailFocused)
+                            .focused($focusedField, equals: .description)
                             .frame(height: 20)
                             .onSubmit(drop)
-                            .onKeyPress(keys: [.tab]) { press in
-                                switch press.modifiers {
-                                case []: dateFocused = true
-                                case .shift: focused = true
-                                default: return .ignored
-                                }
-                                return .handled
-                            }
+
                             .onKeyPress(.escape, action: handleEscapeKey)
                     }
                 }
@@ -1209,6 +1205,7 @@ struct CapturePanel: View {
                 .allowsHitTesting(false)
         }
         .shadow(color: .black.opacity(0.50), radius: 16, y: 8)
+        .background(CaptureKeyCatcher(handle: captureTabOrder).frame(width: 1, height: 1).allowsHitTesting(false))
         .onAppear {
             if let state = model.captureState {
                 text = state.text; detail = state.detail; kind = state.kind; buoyancy = state.buoyancy
@@ -1216,7 +1213,7 @@ struct CapturePanel: View {
                 dateText = state.dateText; dateBad = state.dateBad; inlineDue = state.inlineDue
                 draftID = state.draftID; draftStamp = state.draftStamp
                 parseTitle()
-                focused = true
+                focusedField = .title
                 publish()
                 return
             }
@@ -1230,12 +1227,12 @@ struct CapturePanel: View {
             }
             if d.bool(forKey: "HoldCaptureCalendar") { showCalendar = true }
             if d.bool(forKey: "HoldCaptureCreature") { kind = .idea; applyDefaults() }
-            focused = !d.bool(forKey: "HoldCaptureNoFocus")
+            if !d.bool(forKey: "HoldCaptureNoFocus") { focusedField = .title }
             // The click on the submarine is still being handled when the hatch appears, and the sea keeps focus
             // through it. Ask again once it's done, so typing goes straight into the hatch.
-            if focused {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { focused = true }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { if !dateFocused { focused = true } }
+            if focusedField == .title {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: focusTitleOnOpen)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: focusTitleOnOpen)
             }
             draftStamp = .now
             publish()
@@ -1330,7 +1327,7 @@ struct CapturePanel: View {
                 TextField("", text: Binding(get: { dateText }, set: editDateText))
                     .accessibilityLabel("Due date")
                     .textFieldStyle(.plain).font(Ink.rounded(11.5, .semibold)).foregroundStyle(Ink.ivory)
-                    .focused($dateFocused)
+                    .focused($focusedField, equals: .date)
                     .frame(height: 24)
                     .onSubmit {
                         let trimmed = dateText.trimmingCharacters(in: .whitespaces)
@@ -1339,20 +1336,14 @@ struct CapturePanel: View {
                             calendarMonth = max(.now, d)
                             dateText = ""
                             dateBad = false
-                            dateFocused = false
-                            focused = true
+                            focusedField = .title
                         } else if !trimmed.isEmpty {
                             dateBad = true
                         } else {
-                            dateFocused = false
-                            focused = true
+                            focusedField = .title
                         }
                     }
-                    .onKeyPress(keys: [.tab]) { press in
-                        guard press.modifiers == .shift else { return .ignored }
-                        detailFocused = true
-                        return .handled
-                    }
+
                     .onKeyPress(.escape, action: handleEscapeKey)
             }
             .frame(width: 92)
@@ -1390,7 +1381,7 @@ struct CapturePanel: View {
                     setDue(Sea.deadline(on: picked))
                     dateText = ""; dateBad = false
                     withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) { showCalendar = false }
-                    focused = true
+                    focusedField = .title
                 }
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
@@ -1400,7 +1391,7 @@ struct CapturePanel: View {
                         chip(label, on: false) {
                             setDue(Calendar.current.date(byAdding: .day, value: days, to: .now).map { Sea.deadline(on: $0) })
                             dateText = ""; dateBad = false
-                            dateFocused = false; focused = true
+                            focusedField = .title
                         }
                     }
                 }
@@ -1497,9 +1488,45 @@ struct CapturePanel: View {
         withAnimation(.spring(response: 0.3)) { model.captureOpen = false }
     }
 
+    private func focusTitleOnOpen() {
+        if focusedField == nil || focusedField == .title { focusedField = .title }
+    }
+
+    private func captureTabOrder(_ event: NSEvent) -> Bool {
+        guard event.keyCode == 48, model.isCapturing(in: mode) else { return false }
+        let modifiers = event.modifierFlags.intersection([.shift, .command, .control, .option])
+        let next: Field
+        switch (focusedField, modifiers) {
+        case (.title, []), (.date, .shift): next = .description
+        case (.description, []): next = .date
+        case (.description, .shift): next = .title
+        default: return false
+        }
+        focusedField = next
+        return true
+    }
+
     private func handleEscapeKey() -> KeyPress.Result {
         model.escapeCapture(in: mode) ? .handled : .ignored
     }
+}
+
+private struct CaptureKeyCatcher: NSViewRepresentable {
+    var handle: (NSEvent) -> Bool
+
+    final class HookView: NSView {
+        var handle: (NSEvent) -> Bool = { _ in false }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            (window as? CaptureKeyWindow)?.captureKeyHandler = { [weak self] event in
+                self?.handle(event) == true
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> HookView { HookView() }
+    func updateNSView(_ view: HookView, context: Context) { view.handle = handle }
 }
 
 /// Compact inline month calendar for the hatch's deadline tray. Lives inside the panel so picking a date never

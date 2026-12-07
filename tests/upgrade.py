@@ -124,7 +124,7 @@ def gui(candidate, fixture, root):
         Thread(target=server.serve_forever, daemon=True).start()
         try:
             for mode in ["tampered-feed", "tampered-zip", "offline", "up-to-date", "install",
-                         "background", "background-retry", "quit"]:
+                         "background", "background-retry", "draft-retry", "quit"]:
                 case = root / mode
                 case.mkdir()
                 identifier = "local.submarine.updatefixture." + uuid.uuid4().hex
@@ -185,7 +185,7 @@ def gui(candidate, fixture, root):
                             assert "edit pending on disk: true" in contents, diagnostic
                             assert "pending edit and preferences survived" in outcome, diagnostic
                             assert "confirmed Install Update" in contents and "confirmed Install and Relaunch" in contents, diagnostic
-                        elif mode in {"background", "background-retry", "quit"}:
+                        elif mode in {"background", "background-retry", "draft-retry", "quit"}:
                             assert build == "7" and requested_zip, diagnostic
                             assert "restart offered for 1.0.3, edit pending on disk: true" in contents, diagnostic
                             assert "Install Update" not in contents, diagnostic
@@ -199,6 +199,9 @@ def gui(candidate, fixture, root):
                                 if mode == "background-retry":
                                     assert "blocked restart because the description could not be saved" in contents, diagnostic
                                     assert "retained the edit after Cancel; retrying the staged update" in contents, diagnostic
+                                if mode == "draft-retry":
+                                    assert "ordinary Quit asked before discarding the hatch" in contents, diagnostic
+                                    assert "staged restart asked before discarding the hatch" in contents, diagnostic
                         elif mode == "tampered-zip":
                             assert build == "6" and requested_zip, diagnostic
                             assert "confirmed Install Update" in contents and "Install and Relaunch" not in contents, diagnostic

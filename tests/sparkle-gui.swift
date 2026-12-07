@@ -55,13 +55,15 @@ import Foundation
             finish("ERROR: App delegate did not configure its updater")
             return
         }
-        if ["background", "background-retry", "quit"].contains(mode) {
+        if ["background", "background-retry", "draft-retry", "quit"].contains(mode) {
             if build == "7" {
                 let saved = (try? model.store.load())?.contains { $0.title == "Edit pending before Sparkle relaunched" } == true
                 let descriptionSaved = mode != "background-retry" ||
                     (try? model.store.readDescriptions().values.contains("Description saved after retry")) == true
-                finish(saved && descriptionSaved && updates.readyVersion == nil ? "restarted into the update, pending edits survived" :
-                    "ERROR: Background relaunch state edit=\(saved), description=\(descriptionSaved), ready=\(updates.readyVersion ?? "nil")")
+                let draftSaved = mode != "draft-retry" ||
+                    (try? model.store.load().filter { $0.title == "Retained hatch capture" }.count) == 1
+                finish(saved && descriptionSaved && draftSaved && updates.readyVersion == nil ? "restarted into the update, pending edits survived" :
+                    "ERROR: Background relaunch state edit=\(saved), description=\(descriptionSaved), draft=\(draftSaved), ready=\(updates.readyVersion ?? "nil")")
             } else {
                 waitForBackgroundDownload(updates, model: model)
             }
@@ -119,6 +121,8 @@ import Foundation
                     NSApp.terminate(nil)
                 case "background-retry":
                     self.verifyRestartWithFailedSave(updates, model: model, thing: thing)
+                case "draft-retry":
+                    self.verifyFailedCapture(updates, model: model)
                 default:
                     updates.restartToUpdate()
                 }
@@ -137,6 +141,68 @@ import Foundation
             return
         }
         model.setDescriptionDebounced(thing.id, "Description saved after retry")
+        cancelTermination("blocked restart because the description could not be saved") {
+            guard model.description(thing.id) == "Description saved after retry" else {
+                self.finish("ERROR: Cancelling restart lost the pending description")
+                return
+            }
+            do {
+                try FileManager.default.removeItem(at: sidecar)
+                self.record("retained the edit after Cancel; retrying the staged update")
+                updates.restartToUpdate()
+            } catch {
+                self.finish("ERROR: Could not restore the fixture: \(error)")
+            }
+        }
+        updates.restartToUpdate()
+    }
+
+    private func verifyFailedCapture(_ updates: SubmarineUpdates, model: SeaModel) {
+        let sidecar = model.store.descriptionsURL
+        do {
+            try FileManager.default.createDirectory(at: sidecar, withIntermediateDirectories: false)
+        } catch {
+            finish("ERROR: Could not create failed-capture fixture: \(error)")
+            return
+        }
+        let draft = Thing(title: "Retained hatch capture")
+        let description = "Keep the capture"
+        model.openCapture(.popup)
+        model.captureState = .init(text: draft.title, detail: description, kind: .task, buoyancy: 0.6,
+                                   keepUp: true, touched: false, due: nil, earlyDays: nil, dateText: "",
+                                   dateBad: false, inlineDue: nil, draftID: draft.id, draftStamp: .now)
+        guard !model.add(draft, description: description, fromHatch: .popup) else {
+            finish("ERROR: The failed capture fixture unexpectedly saved")
+            return
+        }
+        cancelTermination("ordinary Quit asked before discarding the hatch") {
+            guard model.hasCaptureInput else {
+                self.finish("ERROR: Cancelling Quit discarded the hatch")
+                return
+            }
+            self.cancelTermination("staged restart asked before discarding the hatch") {
+                guard model.captureState?.text == draft.title && model.captureState?.detail == description else {
+                    self.finish("ERROR: Cancelling restart discarded the hatch")
+                    return
+                }
+                do {
+                    try FileManager.default.removeItem(at: sidecar)
+                    guard model.add(draft, description: description, fromHatch: .popup) else {
+                        self.finish("ERROR: Could not save the retained hatch")
+                        return
+                    }
+                    model.closeCapture(in: .popup)
+                    updates.restartToUpdate()
+                } catch {
+                    self.finish("ERROR: Could not restore the capture fixture: \(error)")
+                }
+            }
+            updates.restartToUpdate()
+        }
+        NSApp.terminate(nil)
+    }
+
+    private func cancelTermination(_ message: String, then resume: @escaping () -> Void) {
         let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] timer in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -146,21 +212,9 @@ import Foundation
                     if buttons.contains(where: { $0.title == "Quit Anyway" }),
                        let cancel = buttons.first(where: { $0.title == "Cancel" }) {
                         timer.invalidate()
-                        self.record("blocked restart because the description could not be saved")
+                        self.record(message)
                         cancel.performClick(nil)
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                            guard model.description(thing.id) == "Description saved after retry" else {
-                                self.finish("ERROR: Cancelling restart lost the pending description")
-                                return
-                            }
-                            do {
-                                try FileManager.default.removeItem(at: sidecar)
-                                self.record("retained the edit after Cancel; retrying the staged update")
-                                updates.restartToUpdate()
-                            } catch {
-                                self.finish("ERROR: Could not restore the fixture: \(error)")
-                            }
-                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: resume)
                         return
                     }
                 }
@@ -169,7 +223,6 @@ import Foundation
         self.timer = timer
         RunLoop.main.add(timer, forMode: .common)
         RunLoop.main.add(timer, forMode: .modalPanel)
-        updates.restartToUpdate()
     }
 
     private func checkWhenReady() {

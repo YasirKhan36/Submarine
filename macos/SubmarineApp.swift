@@ -1,8 +1,22 @@
 import AppKit
 import SwiftUI
 
+@MainActor protocol CaptureKeyWindow: AnyObject {
+    var captureKeyHandler: ((NSEvent) -> Bool)? { get set }
+}
+
+private final class SeaWindow: NSWindow, CaptureKeyWindow {
+    var captureKeyHandler: ((NSEvent) -> Bool)?
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, captureKeyHandler?(event) == true { return }
+        super.sendEvent(event)
+    }
+}
+
 /// A borderless panel that can take keyboard focus (for the hatch text box) without activating the app.
-final class PopupPanel: NSPanel {
+final class PopupPanel: NSPanel, CaptureKeyWindow {
+    var captureKeyHandler: ((NSEvent) -> Bool)?
     var onCancel: (() -> Bool)?
     var onKeyDown: ((NSEvent) -> Bool)?
     override var canBecomeKey: Bool { true }
@@ -10,6 +24,10 @@ final class PopupPanel: NSPanel {
     override func cancelOperation(_ sender: Any?) {
         if onCancel?() == true { return }
         super.cancelOperation(sender)
+    }
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, captureKeyHandler?(event) == true { return }
+        super.sendEvent(event)
     }
     override func keyDown(with event: NSEvent) {
         if onKeyDown?(event) == true { return }
@@ -25,6 +43,7 @@ final class PopupPanel: NSPanel {
     private var panel: PopupPanel?
     private var window: NSWindow?
     private var outsideClick: Any?
+    private var confirmingTermination = false
     private var workspaceObservers: [NSObjectProtocol] = []
     private var appObservers: [NSObjectProtocol] = []
 
@@ -191,13 +210,27 @@ final class PopupPanel: NSPanel {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !model.flushPendingWrites() else { return .terminateNow }
+        guard !confirmingTermination else { return .terminateCancel }
+        let writesSaved = model.flushPendingWrites()
+        let hasDraft = model.hasCaptureInput
+        guard !writesSaved || hasDraft else { return .terminateNow }
+
+        confirmingTermination = true
+        defer { confirmingTermination = false }
         let alert = NSAlert()
-        alert.messageText = "Some changes couldn’t be saved."
-        alert.informativeText = model.problem ?? "Try again before quitting."
+        if writesSaved {
+            alert.messageText = "Discard the capture draft?"
+            alert.informativeText = "Cancel to return to the hatch."
+        } else {
+            alert.messageText = "Some changes couldn’t be saved."
+            alert.informativeText = model.problem ?? "Try again before quitting."
+            if hasDraft { alert.informativeText += "\n\nQuitting will also discard the capture draft." }
+        }
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Quit Anyway")
-        return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+        if alert.runModal() == .alertSecondButtonReturn { return .terminateNow }
+        if model.isCapturing(in: .popup) { panel?.makeKeyAndOrderFront(nil) }
+        return .terminateCancel
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -275,6 +308,7 @@ final class PopupPanel: NSPanel {
     }
 
     private func hidePanel() {
+        guard !confirmingTermination else { return }
         if panel?.isVisible == true { Tips.shared.popupClosed() }
         panel?.orderOut(nil)
         model.popupVisible = false
@@ -345,7 +379,7 @@ final class PopupPanel: NSPanel {
         }
         hidePanel()
         if window == nil {
-            let w = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1060, height: 680),
+            let w = SeaWindow(contentRect: CGRect(x: 0, y: 0, width: 1060, height: 680),
                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
             w.title = "Submarine"
             w.titlebarAppearsTransparent = true
