@@ -150,6 +150,11 @@ def main(executable, root):
     assert "earlyDays" not in demo_raw and not demo_raw.get("pinned", False), demo_raw
     rows = {r["title"]: r for r in json.loads(cli(executable, env, "--list", "--json").stdout)}
     assert not rows["Sprint demo"]["up"] and rows["Sprint demo"].get("hasTime") is True and rows["Sprint demo"].get("leadMinutes", 0) > 0, rows["Sprint demo"]
+    # Regression (F12): moving a timed deadline with a sub-day lead to a date-only deadline drops the timed lead
+    # rather than leaving hasTime=false, leadMinutes=0 (which would surface at 23:59:59).
+    call(executable, env, "tell", thing="Sprint demo", due="in 14 days")
+    rows = {r["title"]: r for r in json.loads(cli(executable, env, "--list", "--json").stdout)}
+    assert rows["Sprint demo"].get("hasTime") is False and "leadMinutes" not in rows["Sprint demo"], rows["Sprint demo"]
     call(executable, env, "let_drift", thing="Sprint demo")
     print("PASS: MCP supports timed deadlines with early_minutes and reconciles clearing back to undated")
     print("PASS: MCP drop_in says 'due tomorrow' and tell(surface_now=false) sinks a deadline-surfaced task")

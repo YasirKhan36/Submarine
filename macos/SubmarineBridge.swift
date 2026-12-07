@@ -169,7 +169,7 @@ final class MCPServer {
                 if let resolved = newDue {
                     if resolved.hasTime {
                         nextMeta = DeadlineMeta(due: resolved.date, hasTime: true, leadMinutes: nextMeta?.leadMinutes)
-                    } else if let lead = nextMeta?.leadMinutes {
+                    } else if nextMeta?.hasTime == false, let lead = nextMeta?.leadMinutes {
                         nextMeta = DeadlineMeta(due: resolved.date, hasTime: false, leadMinutes: lead)
                     } else {
                         nextMeta = nil
