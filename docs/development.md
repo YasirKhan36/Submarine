@@ -53,6 +53,8 @@ sparkle_dir="$(bash macos/package/fetch-sparkle.sh)"
 export SUBMARINE_SPARKLE_PUBLIC_KEY="$("$sparkle_dir/bin/generate_keys" --account submarine -p)"
 ```
 
+If Keychain keeps prompting, sign from the private key backup instead: `export SUBMARINE_SPARKLE_KEY_FILE=/path/to/key-backup.txt`. The release script and `appcast.py --key-file` then use that file and never touch Keychain. The key in the file must match `SUBMARINE_SPARKLE_PUBLIC_KEY`.
+
 The first candidate is v1.0.2 build 6. The signed path requires the expected short version and build number. For the first signed feed use `--bootstrap` only while the public v1.0.0 build 5 is latest and its release has no appcast. For subsequent releases omit `--bootstrap`. Staging fetches the latest production feed, verifies its signature using the matching release key, and requires a strictly higher build. Use a fresh output directory for each candidate and stage the cask outside the tracked tap until publication.
 
 ```sh

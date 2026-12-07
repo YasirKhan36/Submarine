@@ -227,6 +227,7 @@ def main():
     parser.add_argument("--account", default="submarine")
     parser.add_argument("--public-key", required=True)
     parser.add_argument("--test-key", type=Path)
+    parser.add_argument("--key-file", type=Path, help="sign with this production key file instead of the keychain")
     parser.add_argument("--test-feed")
     commands = parser.add_subparsers(dest="command", required=True)
     preflight = commands.add_parser("preflight")
@@ -255,7 +256,9 @@ def main():
         if url.scheme != "https" or not url.hostname or url.hostname == "github.com" or not url.path.endswith("/appcast.xml"):
             parser.error("Use an isolated HTTPS test feed ending in /appcast.xml")
 
-    signer = Signer(args.sparkle_dir, args.account, args.test_key)
+    if args.key_file and args.test_key:
+        parser.error("Choose --key-file or --test-key, not both")
+    signer = Signer(args.sparkle_dir, args.account, args.test_key or args.key_file)
     signer.verify_key(args.public_key)
     if args.command == "verify-draft":
         if args.test_key:
