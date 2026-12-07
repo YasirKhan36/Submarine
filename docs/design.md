@@ -8,8 +8,8 @@ Every thing stores only what you told Submarine about it. Its position is never 
 |---|---|
 | Task or creature (an idea) | `kind` (stored as `task` or `idea`) |
 | How much it matters (one continuous fader, no numbers) | `buoyancy` (0 to 1) |
-| A deadline, if there is one | `due` |
-| How early to bring it back before that deadline | `earlyDays` (optional; if unset, more buoyant = earlier, up to 2 weeks) |
+| A deadline, if there is one (optional clock time) | `due` (with optional clock-time and sub-day lead metadata in `deadlines.json`) |
+| How early to bring it back before that deadline | `earlyDays` (or sub-day `leadMinutes` in `deadlines.json`; if unset, more buoyant = earlier) |
 | "Keep it on the surface" | `pinned` |
 
 From those, `Sea` in `SubmarineCore.swift` works out one date, **when it surfaces**:
@@ -39,7 +39,7 @@ When you drag something to a new depth, Submarine finds the answer that would pu
 
 Lift one surfaced buoy over another. A steel cradle stands up on the lower buoy, the held buoy hovers over it, and a tag says "Let go to stack" (or why the two can't stack). Let go and the buoy drops into the cradle: the lower buoy ducks under the weight and the clamp snaps shut. The lower buoy's lantern comes off for the cradle and goes back on when the pair comes apart. Both tasks must be undated or due on the same calendar day. Click either body or title to select its task. Drag the upper body to peel it off. Drag the lower body to move both.
 
-Hold a pair in the sky until the larger bird lands, then release to settle both. One Undo restores the pair. A pair released beside the sea, below the surface, or over the submarine returns to its surface slot. Peel the upper buoy first to move, tow, or drift a single item, or use the inspector on the individual task.
+Hold a pair in the sky until the larger bird lands, then release to settle both. One Undo restores the pair. A pair released beside the sea, below the surface, or over the submarine returns to its surface slot. Peel the upper buoy first to move, tow, or discard a single item, or use the inspector on the individual task.
 
 Each task keeps its own date, buoyancy and surfacing time. When either task is below the surface, the two are drawn at their own depths. A date edit that makes the dates incompatible, a type change, or an individual removal breaks the link. The link uses the calendar and time zone when it was made.
 
@@ -55,17 +55,17 @@ Each task keeps its own date, buoyancy and surfacing time. When either task is b
 | Now | Surface (in Daylight) | on the water |
 | Later | The Deep | under the water |
 | How much it matters | Buoyancy | how fast it rises and how soon it comes back |
-| A deadline | Deadline (the calendar button) | a cloud overhead that darkens and rains as the date gets closer |
+| A deadline | Deadline (the calendar button, optional time) | a cloud overhead that darkens and rains as the deadline gets closer (drag or scroll a cloud away, or toggle it per task or in Settings) |
 | Finish a task | Settle | a bird carries it away |
-| Let something go unfinished | Let drift | it drifts off the edge |
+| Let something go unfinished | Discard | a shark swims in and eats it |
 | Add something | Drop it in | the submarine releases it |
 
-Settled and drifted things are removed from the sea file. Undo is available for 6 seconds.
+Settled and discarded things are removed from the sea file. Undo is available for 6 seconds.
 
 ## The two windows
 
 - **The menu bar popup** is for getting things done. It shows the sky (where finishing happens), the surface, and the shallows, where the submarine patrols. The deep is out of sight until you scroll under. The surface pushes back first, and trackpad momentum can't throw you back up through it.
-  At rest the popup's water reaches the next 3 days. A faint depth ruler runs down its right edge, with ticks at 1 day, 3 days, 1 week, 2 weeks, 1 month and 3 months; its labels appear only when the pointer is near. Drag any point of the ruler to stretch the scale: pull up to fit more time in view, down to spread things apart. The brass knob marks the bottom of the resting view, and a span let go near a tick settles on it. The choice sticks, and Settings can reset it. Scrolling still dives; the scale changes only when you drag the ruler.
+  At rest the popup's water reaches the next 3 days. A faint depth ruler runs down its right edge, with ticks from 3 hours up to 3 months (3 hours, 6 hours, 12 hours, 1 day, 3 days, 1 week, 2 weeks, 1 month and 3 months); its labels appear only when the pointer is near, and a subtle horizon line marks the 1-day transition between hourly and multi-day scale. Drag any point of the ruler to stretch the scale: pull up to fit more time in view, down to spread things apart. The brass knob marks the bottom of the resting view, and a span let go near a tick settles on it. The choice sticks, and Settings can reset it. Scrolling still dives; the scale changes only when you drag the ruler.
 While diving in either view, select a task to keep the headlamp trained on its buoy. Select another buoy to move the beam. Clear the selection or return to the surface to aim with the pointer again.
 
 - **The full window** is for seeing and organizing everything:
@@ -84,7 +84,7 @@ Sound effects are off by default. Welcome and Settings share one preference. Ena
 |---|---|---|
 | Dive and come back up | A muffled hydrophone rush down and a small surface splash up | A deliberate gesture crosses the waterline in the menu bar sea. |
 | Sink and float | A deep bubble down and a damped lever up | A drag, haul, Float or Sink control, or buoyancy gesture moves an item across the surface and saves. Making a creature into a task uses the lever cue. |
-| Settle, let drift, and bring back | A cloth release, a receding water wash, or a light clasp | The item enters or leaves Recently Settled after a successful save. |
+| Settle, discard, and bring back | A cloth release, a receding water wash, or a light clasp | The item enters or leaves Recently Settled after a successful save. |
 | Capture | A short, muted wooden tap | The hatch has saved a task or creature. |
 | Sonar | A short damped ping | A manual sweep starts, with at least 1.6 seconds between audible pings. |
 

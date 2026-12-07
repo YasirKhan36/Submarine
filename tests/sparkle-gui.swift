@@ -60,8 +60,10 @@ import Foundation
                 let saved = (try? model.store.load())?.contains { $0.title == "Edit pending before Sparkle relaunched" } == true
                 let descriptionSaved = mode != "background-retry" ||
                     (try? model.store.readDescriptions().values.contains("Description saved after retry")) == true
-                let draftSaved = mode != "draft-retry" ||
-                    (try? model.store.load().filter { $0.title == "Retained hatch capture" }.count) == 1
+                let draftSaved = mode != "draft-retry" || (
+                    (try? model.store.load().filter { $0.title == "Retained hatch capture" }.count) == 1 &&
+                    (try? model.store.readDescriptions().values.contains("Keep the capture safely")) == true
+                )
                 finish(saved && descriptionSaved && draftSaved && updates.readyVersion == nil ? "restarted into the update, pending edits survived" :
                     "ERROR: Background relaunch state edit=\(saved), description=\(descriptionSaved), draft=\(draftSaved), ready=\(updates.readyVersion ?? "nil")")
             } else {
@@ -166,63 +168,98 @@ import Foundation
             return
         }
         let statusItem = delegate.flatMap { Mirror(reflecting: $0).descendant("item") as? NSStatusItem }
-        if statusItem?.button?.window != nil {
-            _ = delegate?.perform(Selector(("togglePanel")))
-        }
-        let panel = delegate.flatMap { Mirror(reflecting: $0).descendant("panel") as? PopupPanel }
-        if statusItem?.button?.window != nil {
-            guard let panel, panel.isVisible, panel.level == .popUpMenu else {
-                finish("ERROR: Popup panel did not open before failed capture")
-                return
-            }
-        }
-        let draft = Thing(title: "Retained hatch capture")
-        let description = "Keep the capture"
-        model.openCapture(.popup)
-        model.captureState = .init(text: draft.title, detail: description, kind: .task, buoyancy: 0.6,
-                                   keepUp: true, touched: false, due: nil, earlyDays: nil, dateText: "",
-                                   dateBad: false, inlineDue: nil, draftID: draft.id, draftStamp: .now)
-        guard !model.add(draft, description: description, fromHatch: .popup) else {
-            finish("ERROR: The failed capture fixture unexpectedly saved")
+        guard statusItem?.button?.window != nil else {
+            finish("ERROR: Status item window unavailable for popup draft-retry check")
             return
         }
-        cancelTermination("ordinary Quit asked before discarding the hatch") {
-            guard model.hasCaptureInput else {
-                self.finish("ERROR: Cancelling Quit discarded the hatch")
+        _ = delegate?.perform(Selector(("togglePanel")))
+        guard let panel = delegate.flatMap({ Mirror(reflecting: $0).descendant("panel") as? PopupPanel }),
+              panel.isVisible, panel.level == .popUpMenu else {
+            finish("ERROR: Popup panel did not open before failed capture")
+            return
+        }
+        func sendKey(_ code: UInt16, _ chars: String) {
+            let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                context: nil, characters: chars, charactersIgnoringModifiers: chars,
+                isARepeat: false, keyCode: code)!
+            NSApp.sendEvent(event)
+        }
+        model.openCapture(.popup)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            guard let titleEditor = panel.firstResponder as? NSTextView else {
+                self.finish("ERROR: Popup hatch did not focus title field")
                 return
             }
-            if let panel {
-                guard panel.isVisible && panel.level == .popUpMenu && model.popupVisible && model.isCapturing(in: .popup) else {
-                    self.finish("ERROR: Cancelling Quit hid or did not restore the popup panel")
-                    return
-                }
-            }
-            self.cancelTermination("staged restart asked before discarding the hatch") {
-                guard model.captureState?.text == draft.title && model.captureState?.detail == description else {
-                    self.finish("ERROR: Cancelling restart discarded the hatch")
-                    return
-                }
-                if let panel {
-                    guard panel.isVisible && panel.level == .popUpMenu && model.popupVisible && model.isCapturing(in: .popup) else {
-                        self.finish("ERROR: Cancelling restart hid or did not restore the popup panel")
+            titleEditor.setSelectedRange(NSRange(location: 0, length: titleEditor.string.utf16.count))
+            titleEditor.insertText("Retained hatch capture", replacementRange: NSRange(location: NSNotFound, length: 0))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                sendKey(48, "\t")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    guard let descEditor = panel.firstResponder as? NSTextView else {
+                        self.finish("ERROR: Popup hatch did not focus description field after Tab")
                         return
                     }
-                }
-                do {
-                    try FileManager.default.removeItem(at: sidecar)
-                    guard model.add(draft, description: description, fromHatch: .popup) else {
-                        self.finish("ERROR: Could not save the retained hatch")
-                        return
+                    descEditor.insertText("Keep the capture", replacementRange: NSRange(location: NSNotFound, length: 0))
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                        sendKey(36, "\r")
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            guard model.hasCaptureInput && model.things.allSatisfy({ $0.title != "Retained hatch capture" }) else {
+                                self.finish("ERROR: Failed Return did not retain the popup hatch draft")
+                                return
+                            }
+                            self.cancelTermination("ordinary Quit asked before discarding the hatch") {
+                                guard model.hasCaptureInput,
+                                      panel.isVisible && panel.level == .popUpMenu && panel.isKeyWindow,
+                                      model.popupVisible && model.isCapturing(in: .popup) else {
+                                    self.finish("ERROR: Cancelling Quit hid, blurred, or discarded the popup hatch")
+                                    return
+                                }
+                                guard let activeEditor = panel.firstResponder as? NSTextView else {
+                                    self.finish("ERROR: Popup hatch no longer accepted keyboard input after Cancel")
+                                    return
+                                }
+                                activeEditor.setSelectedRange(NSRange(location: activeEditor.string.utf16.count, length: 0))
+                                activeEditor.insertText(" safely", replacementRange: NSRange(location: NSNotFound, length: 0))
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                                    guard model.captureState?.text.trimmingCharacters(in: .whitespaces) == "Retained hatch capture"
+                                          && model.captureState?.detail == "Keep the capture safely" else {
+                                        self.finish("ERROR: Keyboard input after Cancel did not update the hatch draft: \(String(describing: model.captureState))")
+                                        return
+                                    }
+                                    self.cancelTermination("staged restart asked before discarding the hatch") {
+                                        guard panel.isVisible && panel.level == .popUpMenu && panel.isKeyWindow,
+                                              model.popupVisible && model.isCapturing(in: .popup),
+                                              model.captureState?.text.trimmingCharacters(in: .whitespaces) == "Retained hatch capture",
+                                              model.captureState?.detail == "Keep the capture safely" else {
+                                            self.finish("ERROR: Cancelling restart hid or discarded the popup hatch")
+                                            return
+                                        }
+                                        do {
+                                            try FileManager.default.removeItem(at: sidecar)
+                                            sendKey(36, "\r")
+                                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                                                let saved = (try? model.store.load().filter { $0.title == "Retained hatch capture" }.count) == 1
+                                                let desc = (try? model.store.readDescriptions().values.contains("Keep the capture safely")) == true
+                                                guard saved && desc && !model.captureOpen else {
+                                                    self.finish("ERROR: Retry Return did not save the retained popup hatch cleanly (saved=\(saved), desc=\(desc), open=\(model.captureOpen))")
+                                                    return
+                                                }
+                                                updates.restartToUpdate()
+                                            }
+                                        } catch {
+                                            self.finish("ERROR: Could not restore the capture fixture: \(error)")
+                                        }
+                                    }
+                                    updates.restartToUpdate()
+                                }
+                            }
+                            NSApp.terminate(nil)
+                        }
                     }
-                    model.closeCapture(in: .popup)
-                    updates.restartToUpdate()
-                } catch {
-                    self.finish("ERROR: Could not restore the capture fixture: \(error)")
                 }
             }
-            updates.restartToUpdate()
         }
-        NSApp.terminate(nil)
     }
 
     private func cancelTermination(_ message: String, then resume: @escaping () -> Void) {

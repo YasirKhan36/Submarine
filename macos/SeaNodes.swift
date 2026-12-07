@@ -578,11 +578,19 @@ import SpriteKit
                 cloudSprite.isHidden = true
             }
         }
-        let shouldRain = storm != nil && raining
+        let shouldRain = storm != nil && raining && !cloud.isHidden && cloud.alpha > 0.15
         if shouldRain != lastRaining {
             lastRaining = shouldRain
             rain.particleBirthRate = shouldRain ? 30 : 0
         }
+    }
+
+    /// World-space hit rect (x right, y down) around this buoy's weather cloud, when visible.
+    var cloudWorldRect: CGRect? {
+        guard !cloud.isHidden, !cloudSprite.isHidden, cloud.alpha > 0.12 else { return nil }
+        let w = max(44, cloudSprite.size.width * 0.92)
+        let h = max(28, cloudSprite.size.height * 0.92)
+        return CGRect(x: cloud.position.x - w / 2, y: -cloud.position.y - h / 2, width: w, height: h)
     }
 
     func triggerSonarEcho() {
@@ -1266,6 +1274,143 @@ extension ThingNode: BirdPerch {
         node.position = CGPoint(x: pos.x, y: -pos.y)
         node.xScale = state == .retreat ? -size : size
         node.yScale = size
+    }
+}
+
+// MARK: - Pelagic shark that swims in to eat a discarded buoy or creature
+
+@MainActor final class Shark {
+    let node = SKNode()
+    private let body = SKSpriteNode(texture: Art.sharkBody)
+    private let jaw = SKSpriteNode(texture: Art.sharkJaw)
+    private let tail = SKSpriteNode(texture: Art.sharkTail)
+    let prey: ThingNode
+    let start: TimeInterval
+    let fromX: CGFloat
+    let toX: CGFloat
+    let targetPos: CGPoint
+    let dir: CGFloat
+    let baseScale: CGFloat
+    var chomped = false
+    var done = false
+
+    init(prey: ThingNode, start: TimeInterval, sceneWidth: CGFloat, scale: CGFloat) {
+        self.prey = prey
+        self.start = start
+        self.targetPos = CGPoint(x: prey.x, y: prey.y)
+        self.dir = prey.x < sceneWidth * 0.5 ? 1 : -1
+        self.fromX = dir > 0 ? -96 : sceneWidth + 96
+        self.toX = dir > 0 ? sceneWidth + 110 : -110
+        self.baseScale = max(0.76, scale)
+        node.name = "shark"
+
+        body.size = CGSize(width: 96, height: 52)
+        body.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        body.zPosition = 0.1
+        node.addChild(body)
+
+        jaw.size = CGSize(width: 32, height: 26)
+        jaw.anchorPoint = CGPoint(x: 6.0 / 32.0, y: 10.0 / 26.0)
+        jaw.position = CGPoint(x: 16, y: -9.5)
+        jaw.zPosition = 0.05
+        node.addChild(jaw)
+
+        tail.size = CGSize(width: 34, height: 42)
+        tail.anchorPoint = CGPoint(x: 0.94, y: 0.50)
+        tail.position = CGPoint(x: -41.5, y: -5.5)
+        tail.zPosition = 0.04
+        node.addChild(tail)
+
+        node.xScale = dir * baseScale
+        node.yScale = baseScale
+        node.position = CGPoint(x: fromX, y: -(targetPos.y + 24))
+    }
+
+    func update(clock: TimeInterval, onChomp: (CGPoint) -> Void) {
+        guard !done else { return }
+        let elapsed = clock - start
+        let approachDur: TimeInterval = 0.40
+        let swallowDur: TimeInterval = 0.16
+        let exitDur: TimeInterval = 0.68
+        let tailWave = CGFloat(sin(clock * 19))
+        tail.zRotation = tailWave * 0.24
+        tail.xScale = 0.90 + abs(tailWave) * 0.14
+
+        // Nose reaches the prey at end of approach; shark surges forward over the prey to swallow it whole.
+        let approachCenterX = targetPos.x - dir * 34 * baseScale
+        let swallowCenterX = targetPos.x - dir * 4 * baseScale
+
+        if elapsed < approachDur {
+            let p = max(0, min(1, elapsed / approachDur))
+            let ease = 1 - pow(1 - p, 2.2)
+            let x = fromX + (approachCenterX - fromX) * CGFloat(ease)
+            let y = (targetPos.y + 22) + (targetPos.y - (targetPos.y + 22)) * CGFloat(ease)
+            node.position = CGPoint(x: x, y: -y)
+            node.xScale = dir * baseScale
+            node.yScale = baseScale
+            node.zRotation = dir * CGFloat(0.14 * (1 - p) + 0.04)
+            // Jaw opens wide as the shark closes in on the prey.
+            let openAmt = p < 0.22 ? 0.06 : min(1, (p - 0.22) / 0.66)
+            jaw.zRotation = -CGFloat(openAmt) * 0.54
+            if p > 0.72 {
+                let jitter = CGFloat(sin(clock * 55)) * 1.8
+                prey.position = CGPoint(x: prey.x + jitter, y: -prey.y)
+            }
+            return
+        }
+
+        if elapsed < approachDur + swallowDur {
+            let s = max(0, min(1, (elapsed - approachDur) / swallowDur))
+            let glide = CGFloat(s * (2 - s))
+            let x = approachCenterX + (swallowCenterX - approachCenterX) * glide
+            let y = targetPos.y
+            node.position = CGPoint(x: x, y: -y)
+            node.xScale = dir * baseScale
+            node.yScale = baseScale
+            node.zRotation = dir * CGFloat(0.04 * (1 - s))
+            // Keep jaws wide open as prey is drawn inside, then snap cleanly shut over it.
+            let closeAmt = s < 0.42 ? 0.0 : min(1.0, (s - 0.42) / 0.58)
+            jaw.zRotation = -0.54 * CGFloat(1 - closeAmt) + 0.04 * CGFloat(closeAmt)
+            // Draw prey straight into the open mouth and shrink it away as the shark swallows it.
+            let pull = CGFloat(s * s)
+            let mouthX = x + dir * 20 * baseScale
+            let mouthY = y + 2 * baseScale
+            prey.position = CGPoint(
+                x: targetPos.x + (mouthX - targetPos.x) * pull,
+                y: -(targetPos.y + (mouthY - targetPos.y) * pull)
+            )
+            prey.setScale(max(0.14, 1 - 0.86 * pull))
+            prey.alpha = CGFloat(max(0, 1 - max(0, (s - 0.45) / 0.55)))
+            prey.cloud.alpha = CGFloat(max(0, 1 - s * 2.4))
+            return
+        }
+
+        if !chomped {
+            chomped = true
+            jaw.zRotation = 0.04
+            prey.cloud.removeFromParent()
+            prey.removeFromParent()
+            onChomp(targetPos)
+        }
+
+        let q = max(0, min(1, (elapsed - approachDur - swallowDur) / exitDur))
+        let exitEase = q * q * 0.35 + q * 0.65
+        let x = swallowCenterX + (toX - swallowCenterX) * CGFloat(exitEase)
+        let y = targetPos.y + CGFloat(exitEase) * 44
+        node.position = CGPoint(x: x, y: -y)
+        node.zRotation = -dir * CGFloat(0.12 * min(1, q * 1.6))
+        // Subtle satisfied gulp pulse right after swallowing before gliding away.
+        let gulp = q < 0.28 ? CGFloat(sin((q / 0.28) * .pi)) : 0
+        node.xScale = dir * baseScale * (1 - 0.05 * gulp)
+        node.yScale = baseScale * (1 + 0.11 * gulp)
+        jaw.zRotation = 0.04 * CGFloat(max(0, 1 - q * 5))
+        if q > 0.72 {
+            node.alpha = CGFloat(max(0, 1 - (q - 0.72) / 0.28))
+        }
+        if q >= 1 {
+            done = true
+            node.removeFromParent()
+        }
     }
 }
 

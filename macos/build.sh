@@ -80,7 +80,7 @@ cat > "$staged/Contents/Info.plist" <<PLIST
 PLIST
 
 sdk="$(xcrun --show-sdk-path)"
-sources=(SubmarineCore.swift BuoyStacks.swift Descriptions.swift SubmarineBridge.swift SubmarineServices.swift SubmarineSoundEffects.swift SeaArt.swift BuoyLayout.swift StackRig.swift DepthRuler.swift SeaNodes.swift FloaterOutings.swift SeaScene.swift SubmarineViews.swift SubmarineOnboarding.swift SubmarineUpdates.swift SubmarineApp.swift)
+sources=(SubmarineCore.swift BuoyStacks.swift Descriptions.swift Deadlines.swift SubmarineBridge.swift SubmarineServices.swift SubmarineSoundEffects.swift SeaArt.swift BuoyLayout.swift StackRig.swift DepthRuler.swift SeaNodes.swift FloaterOutings.swift SeaScene.swift SubmarineViews.swift SubmarineOnboarding.swift SubmarineUpdates.swift SubmarineApp.swift)
 compiler=(xcrun swiftc -parse-as-library -swift-version 5 -O -sdk "$sdk")
 
 if [[ "$sparkle" == true ]]; then

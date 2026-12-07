@@ -2,6 +2,7 @@
 
 import json
 import os
+import stat
 import subprocess
 import sys
 from calendar import isleap
@@ -46,6 +47,28 @@ def main(executable, home):
     assert len(retry) == 1 and retry["X"]["description"] == "y", retry
     print("PASS: failed description write leaves no task; retry saves exactly one")
 
+    # A failed sea write after the description succeeds leaves an orphan that is pruned; retry saves one item.
+    sea_failure_home = home / "failed-sea-write"
+    sea_failure_home.mkdir()
+    sea_path = sea_failure_home / "sea.json"
+    sea_path.write_text('{"version":2,"things":[],"gone":[]}\n', encoding="utf-8")
+    os.chflags(sea_path, stat.UF_IMMUTABLE)
+    try:
+        failed_sea = run(executable, sea_failure_home, "--add", "Y: keep me")
+        assert failed_sea.returncode != 0, failed_sea.stdout + failed_sea.stderr
+        assert (sea_failure_home / "descriptions.json").is_file(), "Expected description beforeWrite to run first"
+        assert len(json.loads((sea_failure_home / "descriptions.json").read_text(encoding="utf-8"))) == 1
+    finally:
+        os.chflags(sea_path, 0)
+    empty_after_fail = run(executable, sea_failure_home, "--list")
+    assert empty_after_fail.returncode == 0 and "The sea is empty." in empty_after_fail.stdout, empty_after_fail.stdout
+    assert run(executable, sea_failure_home, "--add", "Y: keep me").returncode == 0
+    retry_sea = listing(executable, sea_failure_home)
+    assert len(retry_sea) == 1 and retry_sea["Y"]["description"] == "keep me", retry_sea
+    pruned_descriptions = json.loads((sea_failure_home / "descriptions.json").read_text(encoding="utf-8"))
+    assert list(pruned_descriptions.keys()) == [retry_sea["Y"]["id"]], pruned_descriptions
+    print("PASS: failed sea write prunes orphaned description and retry saves one item")
+
     parse_home = home / "capture-parse"
     parse_home.mkdir()
     for value in ("Call the bank: ask about the fee due fri", "Dentist due fri: bring insurance card", "Re: budget numbers for Q3", "Pick up Anne - Marie from school"):
@@ -80,10 +103,25 @@ def main(executable, home):
     assert rows["Rent"]["up"] and rows["Rent"]["zone"] == "Surface" and "due" in rows["Rent"], rows["Rent"]
     assert "due tomorrow" in rows["Rent"]["where"], rows["Rent"]
     assert rows["Rent"].get("raining") is True, rows["Rent"]
+    assert rows["Rent"].get("hasTime") is False, rows["Rent"]
     rent_due = local_due_dt(rows["Rent"])
     today = datetime.now().astimezone().date()
-    assert rent_due.date() == today + timedelta(days=1) and rent_due.hour == 17 and rent_due.minute == 0, rent_due
-    print("PASS: 'due tomorrow' is parsed out of the title, stored at 17:00, rains at any hour, and always says 'due tomorrow'")
+    assert rent_due.date() == today + timedelta(days=1) and rent_due.hour == 23 and rent_due.minute == 59, rent_due
+    print("PASS: 'due tomorrow' is parsed out of the title, stored at EOD (23:59), rains at any hour, and always says 'due tomorrow'")
+
+    # Optional clock time + sub-day lead time via deadlines.json sidecar (keeps sea.json clean for v1.0.0 writers)
+    assert run(executable, home, "--add", "Call dentist due tomorrow 3pm", "--early", "2h").returncode == 0
+    rows = listing(executable, home)
+    dentist = rows["Call dentist"]
+    dentist_due = local_due_dt(dentist)
+    assert dentist["hasTime"] is True and dentist.get("leadMinutes") == 120, dentist
+    assert dentist_due.date() == today + timedelta(days=1) and dentist_due.hour == 15 and dentist_due.minute == 0, dentist_due
+    assert not dentist["up"], dentist
+    sea_file = json.loads((home / "sea.json").read_text())
+    assert all("hasTime" not in t and "leadMinutes" not in t for t in sea_file["things"]), "deadline metadata must stay in deadlines.json"
+    assert (home / "deadlines.json").exists(), "timed deadline must write deadlines.json sidecar"
+    run(executable, home, "--drift", "Call dentist")
+    print("PASS: timed deadline ('due tomorrow 3pm --early 2h') stores clock time and sub-day lead in deadlines.json")
 
     tax = rows["Tax return"]
     assert not tax["up"] and 30 <= tax["surfacesInDays"] <= 37 and tax["earlyDays"] == 7, tax

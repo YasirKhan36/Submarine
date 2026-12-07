@@ -143,7 +143,7 @@ struct TipCard: View {
     var body: some View {
         GeometryReader { box in
             if let tip = tips.current, tips.open {
-                let x = min(max(tips.anchor.x, width / 2 + 10), box.size.width - width / 2 - 10)
+                let x = min(max(tips.anchor.x, width / 2 + 12), box.size.width - width / 2 - 12)
                 VStack(spacing: 0) {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: tip.symbol).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Ink.brass)
@@ -157,7 +157,7 @@ struct TipCard: View {
                         }
                         .buttonStyle(.plain).help("Roll it up").accessibilityLabel("Close tip")
                     }
-                    .padding(.leading, 11).padding(.trailing, 6).padding(.vertical, 9)
+                    .padding(.leading, 13).padding(.trailing, 8).padding(.vertical, 10)
                     .frame(width: width)
                     .background(Ink.glass, in: RoundedRectangle(cornerRadius: 12))
                     .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.brass.opacity(0.32), lineWidth: 0.9))
@@ -514,6 +514,16 @@ struct StatusCallout: View {
         }
     }
 
+    private enum MoveError: LocalizedError {
+        case stillRunning
+        var errorDescription: String? {
+            switch self {
+            case .stillRunning:
+                return "Quit the open copy of Submarine before moving this one to Applications."
+            }
+        }
+    }
+
     private static func move() throws {
         let fm = FileManager.default
         let isMoveTest = ProcessInfo.processInfo.environment["SUBMARINE_MOVE_TEST"] != nil
@@ -550,6 +560,9 @@ struct StatusCallout: View {
             let deadline = Date().addingTimeInterval(2.0)
             while Date() < deadline && others.contains(where: { !$0.isTerminated }) {
                 RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+            }
+            if others.contains(where: { !$0.isTerminated }) {
+                throw MoveError.stillRunning
             }
         }
         if fm.fileExists(atPath: destination.path) {

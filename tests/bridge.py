@@ -128,6 +128,19 @@ def main(executable, root):
     assert not err and "Surfaces " in text and "due tomorrow" in text, text
     rows = {r["title"]: r for r in json.loads(cli(executable, env, "--list", "--json").stdout)}
     assert not rows["Submit forms"]["up"] and rows["Submit forms"]["earlyDays"] == 0, rows["Submit forms"]
+
+    text, err = call(executable, env, "drop_in", title="Flight check-in", due="tomorrow 3pm", early_minutes=60)
+    assert not err and "due tomorrow" in text, text
+    text, err = call(executable, env, "get", thing="Flight check-in")
+    assert not err and "1h before the deadline" in text, text
+    rows = {r["title"]: r for r in json.loads(cli(executable, env, "--list", "--json").stdout)}
+    assert rows["Flight check-in"]["hasTime"] is True and rows["Flight check-in"].get("leadMinutes") == 60, rows["Flight check-in"]
+    text, err = call(executable, env, "tell", thing="Flight check-in", due="none")
+    assert not err, text
+    rows = {r["title"]: r for r in json.loads(cli(executable, env, "--list", "--json").stdout)}
+    assert "due" not in rows["Flight check-in"], rows["Flight check-in"]
+    call(executable, env, "let_drift", thing="Flight check-in")
+    print("PASS: MCP supports timed deadlines with early_minutes and reconciles clearing back to undated")
     print("PASS: MCP drop_in says 'due tomorrow' and tell(surface_now=false) sinks a deadline-surfaced task")
 
     seen = json.loads((sea / "connections.json").read_text())["seen"]

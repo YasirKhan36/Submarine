@@ -168,16 +168,6 @@ case "$mode" in
         # The drag-to-Applications installer: the app, an Applications shortcut, and a background with an arrow and
         # a plain note about macOS's first-open check. Laid out by dmgbuild (no Finder scripting, so no permission
         # prompts), installed once into a local virtual environment and pinned.
-        source "$script_dir/version.env"
-        version="${SUBMARINE_VERSION:-1.0.0}"
-        if [[ -z "$dmg_output" ]]; then
-            dmg_output="$repo_root/.build/Submarine-${version}.dmg"
-        elif [[ "$dmg_output" != /* ]]; then
-            dmg_output="$caller_pwd/$dmg_output"
-        fi
-        mkdir -p "$(dirname "$dmg_output")"
-        dmg_path="$(cd "$(dirname "$dmg_output")" && pwd -P)/$(basename "$dmg_output")"
-
         stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/Submarine-dmg.XXXXXX")"
         trap 'rm -rf "$stage_dir"' EXIT
 
@@ -195,11 +185,27 @@ case "$mode" in
                 exit 1
             fi
             ditto "$dmg_app" "$stage_dir/Submarine.app"
-        elif [[ -n "${DMG_FAST:-}" ]]; then
-            bash build.sh "$stage_dir/Submarine.app"   # tests: this Mac's architecture only
+            version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$stage_dir/Submarine.app/Contents/Info.plist" 2>/dev/null || true)"
+            if [[ -z "$version" ]]; then
+                printf 'Missing CFBundleShortVersionString in %s\n' "$dmg_app" >&2
+                exit 1
+            fi
         else
-            bash build.sh --universal "$stage_dir/Submarine.app"
+            source "$script_dir/version.env"
+            version="${SUBMARINE_VERSION:-1.0.0}"
+            if [[ -n "${DMG_FAST:-}" ]]; then
+                bash build.sh "$stage_dir/Submarine.app"   # tests: this Mac's architecture only
+            else
+                bash build.sh --universal "$stage_dir/Submarine.app"
+            fi
         fi
+        if [[ -z "$dmg_output" ]]; then
+            dmg_output="$repo_root/.build/Submarine-${version}.dmg"
+        elif [[ "$dmg_output" != /* ]]; then
+            dmg_output="$caller_pwd/$dmg_output"
+        fi
+        mkdir -p "$(dirname "$dmg_output")"
+        dmg_path="$(cd "$(dirname "$dmg_output")" && pwd -P)/$(basename "$dmg_output")"
         xcrun swift package/dmg-background.swift "$stage_dir/background.png" "$stage_dir/background@2x.png"
         tiffutil -cathidpicheck "$stage_dir/background.png" "$stage_dir/background@2x.png" -out "$stage_dir/background.tiff" >/dev/null
 

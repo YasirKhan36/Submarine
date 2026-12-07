@@ -23,8 +23,8 @@ struct BuoyStack: Codable, Equatable, Identifiable {
         self.top == top.id && self.bottom == bottom.id && Self.compatible(top, bottom, calendar: calendar)
     }
 
-    func surfaced(_ top: Thing, _ bottom: Thing, now: Date) -> Bool {
-        matches(top, bottom) && Sea.isUp(top, now: now) && Sea.isUp(bottom, now: now)
+    func surfaced(_ top: Thing, _ bottom: Thing, topMeta: DeadlineMeta? = nil, bottomMeta: DeadlineMeta? = nil, now: Date) -> Bool {
+        matches(top, bottom) && Sea.isUp(top, meta: topMeta, now: now) && Sea.isUp(bottom, meta: bottomMeta, now: now)
     }
 }
 
@@ -101,17 +101,16 @@ extension Store {
                   stack.settledAt == settlement.at, let pair = settledMembers(of: stack, in: file)
             else { throw BuoyStackError.changed }
             for entry in pair {
-                var thing = entry.thing
-                thing.calendarEventID = nil
-                file.add(thing)
+                file.add(entry.thing)
                 file.deleteForever(entry.id)
             }
         }
     }
 
     private func unchanged(_ drag: BuoyStackDrag, in file: SeaFile, now: Date) throws -> Bool {
+        let deadlines = (try? loadDeadlinesLocked()) ?? [:]
         guard let top = file.thing(drag.stack.top), let bottom = file.thing(drag.stack.bottom),
-              drag.stack.surfaced(top, bottom, now: now) else { return false }
+              drag.stack.surfaced(top, bottom, topMeta: deadlines[top.id], bottomMeta: deadlines[bottom.id], now: now) else { return false }
         // Compare canonical persisted fields, including placement and edits. Newly saved in-memory
         // Things may still carry the subsecond precision the existing SeaFile encoder rounds off.
         let encoder = Self.encoder()

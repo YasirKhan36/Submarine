@@ -6,6 +6,7 @@ import SpriteKit
 /// you're near it, so the water stays clean the rest of the time. `SeaScene` owns the input; this only draws.
 final class DepthRuler: SKNode {
     static let ticks: [(days: Double, name: String)] = [
+        (0.125, "3 hours"), (0.25, "6 hours"), (0.5, "12 hours"),
         (1, "1 day"), (3, "3 days"), (7, "1 week"), (14, "2 weeks"), (30, "1 month"), (90, "3 months"),
     ]
 
@@ -21,7 +22,14 @@ final class DepthRuler: SKNode {
         line.anchorPoint = CGPoint(x: 0.5, y: 1)
         addChild(line)
         for tick in Self.ticks {
-            let mark = SKSpriteNode(color: NSColor(red: 0.93, green: 0.95, blue: 0.96, alpha: 1), size: CGSize(width: 5, height: 1))
+            let isOneDay = tick.days == 1
+            let isSubDay = tick.days < 1
+            let tickColor = isOneDay
+                ? NSColor(red: 0.86, green: 0.84, blue: 0.72, alpha: 1)
+                : isSubDay
+                    ? NSColor(red: 0.68, green: 0.90, blue: 0.92, alpha: 1)
+                    : NSColor(red: 0.93, green: 0.95, blue: 0.96, alpha: 1)
+            let mark = SKSpriteNode(color: tickColor, size: CGSize(width: isOneDay ? 8 : (isSubDay ? 4 : 5), height: isOneDay ? 1.25 : 1))
             mark.anchorPoint = CGPoint(x: 1, y: 0.5)
             let art = StackRigArt.caption(tick.name, warn: false, size: 9)
             let label = SKSpriteNode(texture: art, size: CGSize(width: art.size().width / 3, height: art.size().height / 3))
@@ -44,13 +52,28 @@ final class DepthRuler: SKNode {
         line.size.height = bottom - top
         line.alpha = 0.13 + 0.12 * reveal
         let knobY = y(reach)
+        let oneDayY = y(1)
+        var lastShownLabelY: CGFloat = -.greatestFiniteMagnitude
+        // Lay out from 1 day outward (and 1 day upward for sub-day ticks) so major labels stay legible at every zoom.
         for (tick, mark) in zip(Self.ticks, marks) {
             let ty = y(tick.days)
             mark.tick.position = CGPoint(x: x + 0.5, y: -ty)
-            mark.tick.alpha = 0.28 + 0.4 * reveal
-            mark.label.position = CGPoint(x: x - 7, y: -ty)
-            // The readout replaces a label it would sit on.
-            mark.label.alpha = reveal * (dragging && abs(ty - knobY) < 12 ? 0 : 0.85)
+            let isOneDay = tick.days == 1
+            let isSubDay = tick.days < 1
+            let subDayCrowded = isSubDay && abs(oneDayY - ty) < 11
+            mark.tick.alpha = isOneDay
+                ? (0.42 + 0.45 * reveal)
+                : (subDayCrowded ? 0.10 * reveal : (0.28 + 0.4 * reveal))
+            mark.label.position = CGPoint(x: x - (isOneDay ? 10 : 7), y: -ty)
+            let hitsReadout = dragging && abs(ty - knobY) < 12
+            let tooCloseToOneDay = isSubDay && abs(oneDayY - ty) < 13
+            let tooCloseToPrev = abs(ty - lastShownLabelY) < 12
+            if hitsReadout || tooCloseToOneDay || tooCloseToPrev {
+                mark.label.alpha = 0
+            } else {
+                mark.label.alpha = reveal * (isOneDay ? 0.95 : 0.85)
+                lastShownLabelY = ty
+            }
         }
         knob.position = CGPoint(x: x, y: -knobY)
         knob.alpha = 0.55 + 0.45 * reveal
@@ -66,10 +89,11 @@ final class DepthRuler: SKNode {
         readout.alpha = dragging ? 1 : 0
     }
 
-    /// "3 days", "2 weeks", "1 month": the span named the way you'd say it.
+    /// "3 hours", "3 days", "2 weeks", "1 month": the span named the way you'd say it.
     static func name(_ days: Double) -> String {
         func plural(_ n: Int, _ unit: String) -> String { "\(n) \(unit)\(n == 1 ? "" : "s")" }
         switch days {
+        case ..<0.96: return plural(max(1, Int((days * 24).rounded())), "hour")
         case ..<10.5: return plural(max(1, Int(days.rounded())), "day")
         case ..<25: return plural(Int((days / 7).rounded()), "week")
         default: return plural(Int((days / 30).rounded()), "month")

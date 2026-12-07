@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -64,13 +65,13 @@ def detach_dmg(target: str):
         subprocess.run(["hdiutil", "detach", target, "-force", "-quiet"], capture_output=True, timeout=30)
 
 
-def verify_dmg(dmg_path: Path, throwaway_home: Path):
+def verify_dmg(dmg_path: Path, throwaway_home: Path, expected_version=None, expected_build=None):
     assert dmg_path.is_file() and dmg_path.stat().st_size > 0, f"Missing or empty DMG: {dmg_path}"
     mount_point, dev_entry = attach_dmg(dmg_path)
     try:
         # 1. Volume name, Submarine.app bundle, icon, code signature, and runnable binary
-        ver = bundle_setting("CFBundleShortVersionString")
-        build = bundle_setting("CFBundleVersion")
+        ver = expected_version or bundle_setting("CFBundleShortVersionString")
+        build = expected_build or bundle_setting("CFBundleVersion")
         assert re.fullmatch(rf"Submarine {re.escape(ver)}( \d+)?", mount_point.name), (
             f"Unexpected DMG volume name: {mount_point.name!r} (expected 'Submarine {ver}')"
         )
@@ -239,6 +240,64 @@ def verify_release_and_cask(tmp: Path):
     leftovers = [p for p in move_target.iterdir() if p.name.startswith(".Submarine-moving-")]
     assert not leftovers, f"AppMover left staging directories behind: {leftovers}"
     print("PASS: AppMover clears quarantine on the moved copy, keeps its signature valid, and leaves no staging leftovers")
+
+    # Verify --dmg --app reads the packaged bundle's version instead of checkout version.env
+    alt_app = tmp / "alt-ver" / "Submarine.app"
+    alt_app.parent.mkdir()
+    run(["ditto", str(dist_dir / "Submarine.app"), str(alt_app)])
+    alt_info_path = alt_app / "Contents" / "Info.plist"
+    alt_info = plistlib.loads(alt_info_path.read_bytes())
+    alt_info["CFBundleShortVersionString"] = "1.9.9"
+    alt_info_path.write_bytes(plistlib.dumps(alt_info))
+    run(["codesign", "--force", "--sign", "-", str(alt_app)])
+    alt_dmg = tmp / "Submarine-alt.dmg"
+    run(["bash", "macos/install.sh", "--dmg", str(alt_dmg), "--app", str(alt_app)])
+    verify_dmg(alt_dmg, tmp / "alt-home", expected_version="1.9.9")
+    print("PASS: install.sh --dmg --app labels the DMG from the packaged app's version")
+
+    # Two-instance AppMover check: if the installed copy refuses termination (unsaved draft), abort without replacing it.
+    marker = moved_app / "Contents" / "Resources" / "keep-running-marker"
+    marker.write_text("intact\n", encoding="utf-8")
+    running_env = dict(os.environ, HOME=str(move_home), SUBMARINE_HOME=str(move_sea))
+    running = subprocess.Popen(
+        [
+            str(moved_app / "Contents" / "MacOS" / "submarine"),
+            "-neverOfferMove", "YES",
+            "-welcomeDone", "YES",
+            "-tipsOff", "YES",
+            "-HoldCapture", "Keep draft",
+        ],
+        cwd=str(REPO_ROOT),
+        env=running_env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        time.sleep(1.5)
+        assert running.poll() is None, "Installed copy exited before AppMover ran"
+        aborted = run(
+            [str(exe), "-MoveAnswer", "move", "-neverOfferMove", "NO"],
+            env={
+                "SUBMARINE_MOVE_TEST": "1",
+                "SUBMARINE_MOVE_TARGET": str(move_target),
+                "HOME": str(move_home),
+                "SUBMARINE_HOME": str(move_sea),
+            },
+            check=False,
+            timeout=15,
+        )
+        assert aborted.returncode != 0, f"AppMover replaced a running copy that refused to quit: {aborted.stdout}\n{aborted.stderr}"
+        assert running.poll() is None, "Installed copy with capture draft terminated unexpectedly"
+        assert marker.read_text(encoding="utf-8") == "intact\n", "Installed bundle was replaced despite running instance"
+        leftovers = [p for p in move_target.iterdir() if p.name.startswith(".Submarine-moving-")]
+        assert not leftovers, f"AppMover left staging directories behind after abort: {leftovers}"
+        print("PASS: AppMover aborts without replacing a running copy that keeps a capture draft")
+    finally:
+        if running.poll() is None:
+            running.kill()
+            running.wait(timeout=5)
+        if marker.exists():
+            marker.unlink()
 
 
 def verify_signed_feed(tmp):

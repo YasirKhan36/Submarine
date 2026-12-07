@@ -108,7 +108,17 @@ final class PopupPanel: NSPanel, CaptureKeyWindow {
         }
         // Development aid: `-HoldCapture "some text"` opens the popup with the hatch open and that text typed in.
         if let held = UserDefaults.standard.string(forKey: "HoldCapture") {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.showPanel(); self?.model.heldCaptureText = held; self?.model.openCapture() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self else { return }
+                self.model.heldCaptureText = held
+                self.showPanel()
+                if self.panel?.isVisible == true {
+                    self.model.openCapture(.popup)
+                } else {
+                    self.showWindow()
+                    self.model.openCapture(.chart)
+                }
+            }
         }
         let defaults = UserDefaults.standard
         // Development aid: `-OpenPopupOnLaunch YES` opens the popup (with `-ShowTip dive` etc. to preview a tip).

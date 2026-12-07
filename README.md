@@ -52,7 +52,7 @@ Click the submarine in your menu bar whenever you want to glance at your sea.
 - **Drop something in:** Click the patrolling submarine inside the sea or press `N` to open its hatch. Type a short title, press `Tab` for the optional one-line description and again for the due date (`⇧Tab` moves back), or write `Title: description` inline. Use the controls (Task or Creature, `↑` / `↓` or the fader to adjust buoyancy, and the round gauge to toggle surfacing now vs. sinking), or type shorthand directly (`Rent due fri`, `~ pocket field recorder` for a creature, `Rent due fri !` to pin a dated item to the surface). Type a due date straight into the date field at the top right (`fri`, `dec 4th`, `3d`, `2w`), pick Tomorrow, 3 days, 1 week or 1 month while it's empty, or click its calendar icon for the month. Once there's a date, the row for when it should surface unfolds underneath.
 - **Dive:** Scroll down in the popup. The surface pushes back briefly before letting you break under into Rising water and the Still Deep. Double-click any buoy or creature to open it in the full window, selected. To haul a deep item up, drag it onto the submarine.
 - **Stack two surfaced buoys** by lifting one over another and letting go; it drops into a steel cradle on the lower buoy. Both must be undated or due on the same day. Drag the bottom to move both, or the top to peel it off. The larger bird settles the pair with one Undo.
-- **Finish or let go:** Drag a task into the sky and hold until a seabird lands on it, then release to settle it. Drag anything off the side to let it drift. Either action shows a 6-second undo toast, and the item stays restorable for 30 days in **Recently settled**.
+- **Finish or let go:** Drag a task into the sky and hold until a seabird lands on it, then release to settle it. Drag anything off the side to discard it (a shark swims in to take it away). Either action shows a 6-second undo toast, and the item stays restorable for 30 days in **Recently settled**.
 
 ### The full window
 
@@ -70,7 +70,7 @@ Press `⌘O` or click the top-right button in the popup to open the full window.
 | :---: | :---: |
 | <img src="docs/images/demo-sonar.png" alt="Submarine full window at night with Sonar searching kyoto, locking Book Kyoto flights and Kyoto photo zine as a glowing double sonar ring sweeps across the sea" width="390"> | <img src="docs/images/demo-tidescrub.png" alt="Submarine full window at golden hour with Tide Scrub held at +21d showing Book Kyoto flights under a storm cloud and Build cedar bookshelf risen to the surface" width="390"> |
 
-The sidebar also holds **Tide Table** (a chronological list of what surfaces when), **Recently settled** (restore settled or drifted items within 30 days), **Connections**, and **Settings** (launch at login, tip and welcome replay, and a **Show** button to reveal your sea file in Finder).
+The sidebar also holds **Tide Table** (a chronological list of what surfaces when), **Recently settled** (restore settled or discarded items within 30 days), **Connections**, and **Settings** (launch at login, tip and welcome replay, and a **Show** button to reveal your sea file in Finder).
 
 ## How the sea works
 

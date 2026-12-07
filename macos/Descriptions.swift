@@ -32,10 +32,18 @@ extension Store {
 
     /// An empty description removes the entry. Never call from inside `transact`: both take the sea lock.
     func setDescription(_ text: String, for id: UUID) throws {
+        try setDescriptions([id: text])
+    }
+
+    /// Applies a batch of description updates in one locked, atomic sidecar write.
+    func setDescriptions(_ updates: [UUID: String]) throws {
+        guard !updates.isEmpty else { return }
         try withSeaLock {
             var saved = try loadDescriptions()
-            let clean = Self.cleanDescription(text)
-            if clean.isEmpty { saved[id] = nil } else { saved[id] = clean }
+            for (id, text) in updates {
+                let clean = Self.cleanDescription(text)
+                if clean.isEmpty { saved[id] = nil } else { saved[id] = clean }
+            }
             try saveDescriptions(saved)
         }
     }

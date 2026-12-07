@@ -200,7 +200,7 @@ struct SkyMood: Equatable {
 
     /// Dithered ocean column aligned cleanly to the real Thermocline fraction (0..1) so light extinction marks depth naturally.
     static func oceanColumnTexture(topWater: NSColor, thermoFraction: CGFloat, height: Int = 512) -> SKTexture {
-        let tf = min(0.82, max(0.18, thermoFraction))
+        let tf = min(0.94, max(0.12, thermoFraction))
         let colors: [NSColor] = [
             topWater,
             NSColor(red: 0.082, green: 0.345, blue: 0.505, alpha: 1),      // sunlit coastal shallows
@@ -215,8 +215,8 @@ struct SkyMood: Equatable {
             tf * 0.22,
             tf * 0.56,
             tf * 0.94,
-            min(0.95, tf + 0.05),
-            min(0.98, tf + (1 - tf) * 0.55),
+            min(0.97, tf + min(0.05, (1 - tf) * 0.25)),
+            min(0.99, tf + (1 - tf) * 0.58),
             1.0
         ]
         return ditheredLinear(colors, stops, height: height)
@@ -1667,6 +1667,188 @@ struct SkyMood: Equatable {
                          bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
                          provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)!
         return SKTexture(cgImage: cg)
+    }
+
+    /// Volumetric painterly pelagic shark (facing right) with separate hinged lower jaw and caudal tail fin.
+    static let sharkBody: SKTexture = image(CGSize(width: 96, height: 52), scale: 2) { ctx, _ in
+        let cs = CGColorSpaceCreateDeviceRGB()
+
+        // Tall swept-back dorsal fin (drawn behind body highlight seam)
+        let dorsal = CGMutablePath()
+        dorsal.move(to: CGPoint(x: 42, y: 31))
+        dorsal.addQuadCurve(to: CGPoint(x: 34, y: 50), control: CGPoint(x: 42, y: 44))
+        dorsal.addQuadCurve(to: CGPoint(x: 56, y: 31), control: CGPoint(x: 48, y: 43))
+        dorsal.closeSubpath()
+        ctx.saveGState()
+        ctx.addPath(dorsal)
+        ctx.clip()
+        if let g = CGGradient(colorsSpace: cs, colors: [
+            NSColor(red: 0.28, green: 0.45, blue: 0.56, alpha: 1).cgColor,
+            NSColor(red: 0.14, green: 0.27, blue: 0.38, alpha: 1).cgColor
+        ] as CFArray, locations: [0, 1]) {
+            ctx.drawLinearGradient(g, start: CGPoint(x: 44, y: 50), end: CGPoint(x: 44, y: 30), options: [])
+        }
+        ctx.restoreGState()
+
+        // Small second dorsal fin
+        let smallFin = CGMutablePath()
+        smallFin.move(to: CGPoint(x: 19, y: 25.5))
+        smallFin.addQuadCurve(to: CGPoint(x: 13.5, y: 32.5), control: CGPoint(x: 17.5, y: 30.5))
+        smallFin.addLine(to: CGPoint(x: 24.5, y: 26))
+        smallFin.closeSubpath()
+        ctx.setFillColor(NSColor(red: 0.17, green: 0.31, blue: 0.42, alpha: 1).cgColor)
+        ctx.addPath(smallFin)
+        ctx.fillPath()
+
+        // Streamlined counter-shaded torpedo body with smooth underslung snout & rounded jaw cheek
+        let body = CGMutablePath()
+        body.move(to: CGPoint(x: 5, y: 21))
+        body.addCurve(to: CGPoint(x: 52, y: 34), control1: CGPoint(x: 18, y: 26.5), control2: CGPoint(x: 36, y: 35))
+        body.addCurve(to: CGPoint(x: 93, y: 22.8), control1: CGPoint(x: 70, y: 33.2), control2: CGPoint(x: 86, y: 28.2))
+        // Underslung snout back into the mouth corner
+        body.addQuadCurve(to: CGPoint(x: 66, y: 18.0), control: CGPoint(x: 82, y: 18.6))
+        // Smooth cheek curve down to belly hinge line (matches lower jaw ivory belly seamlessly)
+        body.addQuadCurve(to: CGPoint(x: 62, y: 12.8), control: CGPoint(x: 65, y: 14.8))
+        // Belly tapering smoothly back to tail peduncle
+        body.addCurve(to: CGPoint(x: 5, y: 19.6), control1: CGPoint(x: 44, y: 11.4), control2: CGPoint(x: 20, y: 14.6))
+        body.addQuadCurve(to: CGPoint(x: 5, y: 21), control: CGPoint(x: 3.5, y: 20.3))
+        body.closeSubpath()
+
+        ctx.saveGState()
+        ctx.addPath(body)
+        ctx.clip()
+        if let g = CGGradient(colorsSpace: cs, colors: [
+            NSColor(red: 0.30, green: 0.49, blue: 0.60, alpha: 1).cgColor,
+            NSColor(red: 0.18, green: 0.34, blue: 0.46, alpha: 1).cgColor,
+            NSColor(red: 0.84, green: 0.90, blue: 0.92, alpha: 1).cgColor,
+            NSColor(red: 0.90, green: 0.94, blue: 0.95, alpha: 1).cgColor
+        ] as CFArray, locations: [0, 0.47, 0.74, 1]) {
+            ctx.drawLinearGradient(g, start: CGPoint(x: 52, y: 35), end: CGPoint(x: 52, y: 11.5), options: [])
+        }
+        // Subtle upper-right key light along dorsal brow
+        ctx.setFillColor(NSColor(red: 0.76, green: 0.91, blue: 0.96, alpha: 0.22).cgColor)
+        ctx.fillEllipse(in: CGRect(x: 38, y: 27, width: 44, height: 7))
+        ctx.restoreGState()
+
+        // Crisp little upper teeth curving neatly along the snout line
+        ctx.setFillColor(NSColor(red: 0.98, green: 0.97, blue: 0.93, alpha: 0.96).cgColor)
+        for (tx, ty) in [(70.5, 18.4), (75.0, 18.8), (79.5, 19.4), (84.0, 20.2)] as [(CGFloat, CGFloat)] {
+            let tooth = CGMutablePath()
+            tooth.move(to: CGPoint(x: tx - 1.4, y: ty + 0.4))
+            tooth.addLine(to: CGPoint(x: tx + 1.4, y: ty + 0.7))
+            tooth.addLine(to: CGPoint(x: tx - 0.2, y: ty - 2.6))
+            tooth.closeSubpath()
+            ctx.addPath(tooth)
+            ctx.fillPath()
+        }
+
+        // Pectoral fin sweeping down and back
+        let pec = CGMutablePath()
+        pec.move(to: CGPoint(x: 57, y: 16.5))
+        pec.addQuadCurve(to: CGPoint(x: 36, y: 3.5), control: CGPoint(x: 50, y: 5.5))
+        pec.addQuadCurve(to: CGPoint(x: 46, y: 16.5), control: CGPoint(x: 41, y: 10.5))
+        pec.closeSubpath()
+        ctx.saveGState()
+        ctx.addPath(pec)
+        ctx.clip()
+        if let g = CGGradient(colorsSpace: cs, colors: [
+            NSColor(red: 0.20, green: 0.36, blue: 0.48, alpha: 1).cgColor,
+            NSColor(red: 0.11, green: 0.22, blue: 0.32, alpha: 1).cgColor
+        ] as CFArray, locations: [0, 1]) {
+            ctx.drawLinearGradient(g, start: CGPoint(x: 53, y: 16.5), end: CGPoint(x: 37, y: 3.5), options: [])
+        }
+        ctx.restoreGState()
+
+        // Three subtle gill slits
+        ctx.setStrokeColor(NSColor(red: 0.09, green: 0.20, blue: 0.29, alpha: 0.55).cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.setLineCap(.round)
+        for gx in [57.5, 60.5, 63.5] as [CGFloat] {
+            ctx.move(to: CGPoint(x: gx, y: 24.5))
+            ctx.addQuadCurve(to: CGPoint(x: gx - 0.8, y: 18.2), control: CGPoint(x: gx + 0.8, y: 21.5))
+            ctx.strokePath()
+        }
+
+        // Eye with lively glint
+        ctx.setFillColor(NSColor(red: 0.04, green: 0.08, blue: 0.13, alpha: 1).cgColor)
+        ctx.fillEllipse(in: CGRect(x: 75.5, y: 23.8, width: 4.2, height: 4.2))
+        ctx.setFillColor(NSColor(red: 0.98, green: 0.99, blue: 1.0, alpha: 0.92).cgColor)
+        ctx.fillEllipse(in: CGRect(x: 77.4, y: 26.0, width: 1.4, height: 1.4))
+    }
+
+    /// Hinged lower jaw (pivot at (6, 10) -> body (64, 16.5)). Includes an upward throat cavity fan that stays
+    /// hidden behind `sharkBody` when closed and smoothly fills the open mouth when rotated open.
+    static let sharkJaw: SKTexture = image(CGSize(width: 32, height: 26), scale: 2) { ctx, _ in
+        let cs = CGColorSpaceCreateDeviceRGB()
+
+        // Dark crimson-slate mouth interior fan (hidden behind opaque body at zRotation == 0, revealed as jaw opens)
+        let mouth = CGMutablePath()
+        mouth.move(to: CGPoint(x: 5, y: 10))
+        mouth.addLine(to: CGPoint(x: 20.4, y: 19.0))
+        mouth.addQuadCurve(to: CGPoint(x: 27.5, y: 12.2), control: CGPoint(x: 24.5, y: 15.8))
+        mouth.addQuadCurve(to: CGPoint(x: 5, y: 8.5), control: CGPoint(x: 16, y: 9.2))
+        mouth.closeSubpath()
+        ctx.saveGState()
+        ctx.addPath(mouth)
+        ctx.clip()
+        if let g = CGGradient(colorsSpace: cs, colors: [
+            NSColor(red: 0.18, green: 0.08, blue: 0.11, alpha: 1).cgColor,
+            NSColor(red: 0.36, green: 0.15, blue: 0.18, alpha: 1).cgColor
+        ] as CFArray, locations: [0, 1]) {
+            ctx.drawLinearGradient(g, start: CGPoint(x: 6, y: 14), end: CGPoint(x: 26, y: 12), options: [])
+        }
+        ctx.restoreGState()
+
+        // Lower pale ivory jaw contour seamlessly extending the shark's belly curve
+        let jaw = CGMutablePath()
+        jaw.move(to: CGPoint(x: 1.5, y: 11.2))
+        jaw.addQuadCurve(to: CGPoint(x: 29.0, y: 12.8), control: CGPoint(x: 16.5, y: 10.6))
+        jaw.addQuadCurve(to: CGPoint(x: 4.0, y: 6.3), control: CGPoint(x: 18.5, y: 6.4))
+        jaw.addQuadCurve(to: CGPoint(x: 1.5, y: 11.2), control: CGPoint(x: 0.5, y: 8.4))
+        jaw.closeSubpath()
+        ctx.saveGState()
+        ctx.addPath(jaw)
+        ctx.clip()
+        if let g = CGGradient(colorsSpace: cs, colors: [
+            NSColor(red: 0.84, green: 0.90, blue: 0.92, alpha: 1).cgColor,
+            NSColor(red: 0.90, green: 0.94, blue: 0.95, alpha: 1).cgColor
+        ] as CFArray, locations: [0, 1]) {
+            ctx.drawLinearGradient(g, start: CGPoint(x: 15, y: 13), end: CGPoint(x: 15, y: 6), options: [])
+        }
+        ctx.restoreGState()
+
+        // Small lower teeth along the gum line
+        ctx.setFillColor(NSColor(red: 0.98, green: 0.97, blue: 0.93, alpha: 0.96).cgColor)
+        for (tx, ty) in [(12.0, 10.8), (16.8, 11.0), (21.6, 11.5)] as [(CGFloat, CGFloat)] {
+            let tooth = CGMutablePath()
+            tooth.move(to: CGPoint(x: tx - 1.3, y: ty - 0.3))
+            tooth.addLine(to: CGPoint(x: tx + 1.3, y: ty - 0.1))
+            tooth.addLine(to: CGPoint(x: tx + 0.2, y: ty + 2.9))
+            tooth.closeSubpath()
+            ctx.addPath(tooth)
+            ctx.fillPath()
+        }
+    }
+
+    static let sharkTail: SKTexture = image(CGSize(width: 34, height: 42), scale: 2) { ctx, _ in
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let fin = CGMutablePath()
+        fin.move(to: CGPoint(x: 33.5, y: 22.8))
+        fin.addQuadCurve(to: CGPoint(x: 2, y: 40), control: CGPoint(x: 21, y: 36))
+        fin.addQuadCurve(to: CGPoint(x: 18, y: 21), control: CGPoint(x: 14, y: 28))
+        fin.addQuadCurve(to: CGPoint(x: 9, y: 4), control: CGPoint(x: 16, y: 12))
+        fin.addQuadCurve(to: CGPoint(x: 33.5, y: 19.2), control: CGPoint(x: 22, y: 12))
+        fin.closeSubpath()
+        ctx.saveGState()
+        ctx.addPath(fin)
+        ctx.clip()
+        if let g = CGGradient(colorsSpace: cs, colors: [
+            NSColor(red: 0.25, green: 0.42, blue: 0.54, alpha: 1).cgColor,
+            NSColor(red: 0.13, green: 0.26, blue: 0.37, alpha: 1).cgColor
+        ] as CFArray, locations: [0, 1]) {
+            ctx.drawLinearGradient(g, start: CGPoint(x: 16, y: 40), end: CGPoint(x: 16, y: 4), options: [])
+        }
+        ctx.restoreGState()
     }
 
     static func image(_ size: CGSize, scale: CGFloat = 1, draw: (CGContext, CGSize) -> Void) -> SKTexture {

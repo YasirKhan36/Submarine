@@ -13,7 +13,9 @@ import SpriteKit
         try headlamp(root.appendingPathComponent("headlamp-popup"), mode: .popup)
         try headlamp(root.appendingPathComponent("headlamp-chart"), mode: .chart)
         reach()
+        try deadlinesAndSubDay(root.appendingPathComponent("deadlines"))
         try rulerDrag(root.appendingPathComponent("ruler"))
+        try cloudsAndShark(root.appendingPathComponent("clouds-shark"))
     }
 
     @MainActor static func failedDescriptionRetry(_ root: URL) throws {
@@ -36,6 +38,11 @@ import SpriteKit
         precondition(model.flushPendingWrites())
         let savedDescriptions = try store.readDescriptions()
         precondition(savedDescriptions[item.id] == "Unsaved description")
+        // An unrelated apply (such as Calendar bookkeeping) during the description debounce must not cancel autosave.
+        model.setDescriptionDebounced(item.id, "Autosaved past apply")
+        model.recordCalendarEvents([item.id: "cal-event-1"])
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        precondition(try! store.readDescriptions()[item.id] == "Autosaved past apply", "Unrelated apply cancelled description autosave")
         print("PASS: failed description autosave survives unrelated writes and succeeds on retry")
     }
 
@@ -105,7 +112,24 @@ import SpriteKit
         send(.leftMouseDown, x, threeDays)
         send(.leftMouseDragged, x, knob + 3); send(.leftMouseUp, x, knob + 3); advance(2)
         precondition(SeaScene.popupReachDays == 3, "let go near the 3-day tick: \(SeaScene.popupReachDays)")
-        print("PASS: dragging the depth ruler zooms the menu bar sea, saves it, snaps to ticks, and never grabs a buoy")
+
+        // Regression: dragging down to the 3-hour minimum (0.125d) while updating frames mid-drag must still
+        // rebuild the ocean backdrop column, thermocline band, and abyssal seafloor on release.
+        func descendants(_ n: SKNode) -> [SKNode] { [n] + n.children.flatMap(descendants) }
+        send(.leftMouseDown, x, 340)
+        send(.leftMouseDragged, x, 4000); advance(4)
+        send(.leftMouseUp, x, 4000); advance(4)
+        precondition(SeaScene.popupReachDays == 0.125, "expected 3-hour clamp, got \(SeaScene.popupReachDays)")
+        let expectedBottomY = ocean.thermoY + ocean.stillH + 90
+        let seaSprite = descendants(ocean).compactMap { $0 as? SKSpriteNode }.first { $0.name == "oceanColumn" }!
+        let seaBottomY = -seaSprite.position.y + seaSprite.size.height
+        precondition(seaBottomY >= expectedBottomY, "ocean column must cover full 3-hour abyss (\(seaBottomY) < \(expectedBottomY))")
+        let thermo = descendants(ocean).compactMap { $0 as? ThermoclineBand }.first!
+        precondition(abs(-thermo.position.y - ocean.thermoY) < 1, "thermocline band must rebuild to thermoY (\(-thermo.position.y) vs \(ocean.thermoY))")
+        let floor = descendants(ocean).compactMap { $0 as? SKSpriteNode }.first { $0.name == "seafloor" }!
+        let expectedFloorY = expectedBottomY - max(0, expectedBottomY - size.height) * 0.13
+        precondition(abs(-floor.position.y - (expectedFloorY + 6)) < 1, "seafloor must rebuild to abyssal bottom (\(-floor.position.y) vs \(expectedFloorY + 6))")
+        print("PASS: dragging the depth ruler zooms the menu bar sea, saves it, snaps to ticks, rebuilds the 3-hour abyss, and never grabs a buoy")
     }
 
     /// The menu bar sea's resting view reaches the chosen horizon: that day is in view with room for its title and
@@ -124,13 +148,112 @@ import SpriteKit
             precondition(SeaScene.snappedReach(days * 1.04) == days, "close to \(days) settles on it")
         }
         precondition(SeaScene.snappedReach(4.6) == 4.6, "between ticks stays where it was let go")
-        precondition(SeaScene.popupReach(timedHeight: 100_000) == 1 && abs(SeaScene.popupReach(timedHeight: 10) - 90) < 0.001, "the ruler stops at a day and at three months")
-        precondition(DepthRuler.name(1) == "1 day" && DepthRuler.name(4.6) == "5 days" && DepthRuler.name(14) == "2 weeks" && DepthRuler.name(30) == "1 month" && DepthRuler.name(90) == "3 months")
+        precondition(abs(SeaScene.popupReach(timedHeight: 100_000) - 0.125) < 0.001 && abs(SeaScene.popupReach(timedHeight: 10) - 90) < 0.001, "the ruler stops at three hours and at three months")
+        precondition(DepthRuler.name(0.125) == "3 hours" && DepthRuler.name(0.25) == "6 hours" && DepthRuler.name(0.5) == "12 hours"
+                     && DepthRuler.name(1) == "1 day" && DepthRuler.name(4.6) == "5 days" && DepthRuler.name(14) == "2 weeks"
+                     && DepthRuler.name(30) == "1 month" && DepthRuler.name(90) == "3 months")
         UserDefaults.standard.set(400.0, forKey: SeaScene.popupReachKey)
         precondition(SeaScene.popupReachDays == 3, "an out-of-range saved value falls back to 3 days")
         UserDefaults.standard.removeObject(forKey: SeaScene.popupReachKey)
         precondition(SeaScene.popupReachDays == 3)
-        print("PASS: the menu bar sea reaches 3 days by default, the ruler zooms it from a day to three months, inverts exactly and snaps to its ticks")
+        print("PASS: the menu bar sea reaches 3 days by default, the ruler zooms it from 3 hours to three months, inverts exactly and snaps to its ticks")
+    }
+
+    /// Optional clock times, EOD date-only deadlines, sub-day surfacing/sinking, 1-day depth curve round-trip,
+    /// and deadlines.json sidecar reconciliation with v1.0.0 writers.
+    @MainActor static func deadlinesAndSubDay(_ root: URL) throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "America/Chicago")!
+        let ref = cal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 10, minute: 0))!
+
+        // Two-regime depth curve round-trips cleanly across the 1-day boundary.
+        for d in [0.125, 0.25, 0.5, 1.0, 3.0, 7.0, 14.0, 30.0, 90.0] {
+            let depth = Sea.depth(days: d)
+            let back = Sea.days(depth: depth)
+            precondition(abs(back - d) < 1e-6, "Sea.depth/days round-trip failed for \(d): \(back)")
+        }
+        precondition(abs(Sea.depth(days: 1.0) - Sea.oneDayDepth) < 1e-9)
+
+        // Date-only deadline stores EOD (23:59:59) but day-based surfacing anchors to start-of-day.
+        let eodToday = Sea.deadline(on: ref, calendar: cal)
+        let eodComps = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: eodToday)
+        precondition(eodComps.hour == 23 && eodComps.minute == 59 && eodComps.second == 59, "Expected EOD 23:59:59, got \(eodComps)")
+        var onDay = Thing(title: "Pay rent")
+        onDay.due = eodToday; onDay.earlyDays = 0; onDay.pinned = false
+        precondition(Sea.isUp(onDay, now: ref, calendar: cal), "Date-only 'On day' must surface in the morning, not 23:59:59")
+        precondition(!Sea.canSink(onDay, now: ref, calendar: cal), "Date-only task due today stays on the surface")
+
+        // Timed deadline later today can sink below the surface and resurface at its sub-day lead.
+        let todayFivePM = Sea.deadline(on: ref, hour: 17, minute: 0, calendar: cal)
+        var timed = Thing(title: "Ship build")
+        timed.created = ref; timed.due = todayFivePM; timed.pinned = false
+        var timedMeta: DeadlineMeta? = DeadlineMeta(due: todayFivePM, hasTime: true, leadMinutes: 60)
+        precondition(!Sea.isUp(timed, meta: timedMeta, now: ref, calendar: cal), "Due 5pm with 1h lead should be sunk at 10am")
+        precondition(Sea.canSink(timed, meta: timedMeta, now: ref, calendar: cal))
+        precondition(abs(Sea.daysUntilUp(timed, meta: timedMeta, now: ref, calendar: cal) - 6.0 / 24.0) < 0.001)
+        let atFourThirty = Sea.deadline(on: ref, hour: 16, minute: 30, calendar: cal)
+        precondition(Sea.isUp(timed, meta: timedMeta, now: atFourThirty, calendar: cal), "Should surface by 4pm")
+        Sea.letSink(&timed, meta: &timedMeta, now: atFourThirty, calendar: cal)
+        precondition(!Sea.isUp(timed, meta: timedMeta, now: atFourThirty, calendar: cal), "Timed task can sink again before 5pm")
+        precondition((timedMeta?.leadMinutes ?? -1) < 30, "letSink should step timed lead below remaining 30m: \(String(describing: timedMeta))")
+
+        // Parser coverage: date + time, 24h, relative hours/mins, bare time, partial edit grace, 1m = 1 month preserved.
+        let fri3 = Capture.deadline(from: "fri 3pm", now: ref, calendar: cal)
+        precondition(fri3?.hasTime == true && cal.component(.hour, from: fri3!.date) == 15)
+        let t24 = Capture.deadline(from: "today 14:30", now: ref, calendar: cal)
+        precondition(t24?.hasTime == true && cal.component(.hour, from: t24!.date) == 14 && cal.component(.minute, from: t24!.date) == 30)
+        let relH = Capture.deadline(from: "in 2h", now: ref, calendar: cal)
+        precondition(relH?.hasTime == true && abs(relH!.date.timeIntervalSince(ref) - 7200) < 5)
+        let relM = Capture.deadline(from: "45min", now: ref, calendar: cal)
+        precondition(relM?.hasTime == true && abs(relM!.date.timeIntervalSince(ref) - 2700) < 5)
+        let barePast = Capture.deadline(from: "9am", now: ref, calendar: cal)
+        precondition(barePast?.hasTime == true && Sea.calendarDays(from: ref, to: barePast!.date, calendar: cal) == 1, "Past bare time rolls to tomorrow")
+        let bareFuture = Capture.deadline(from: "3pm", now: ref, calendar: cal)
+        precondition(bareFuture?.hasTime == true && Sea.calendarDays(from: ref, to: bareFuture!.date, calendar: cal) == 0, "Future bare time stays today")
+        let jan31 = cal.date(from: DateComponents(year: 2026, month: 1, day: 31, hour: 10, minute: 0))!
+        precondition(Capture.deadline(from: "1m", now: jan31, calendar: cal)?.hasTime == false)
+        precondition(Capture.date(from: "1m", now: jan31, calendar: cal) == Capture.date(from: "in 1 month", now: jan31, calendar: cal))
+        precondition(Capture.isPartialTimeEdit("Dec 18 3", now: ref, calendar: cal))
+        precondition(Capture.isPartialTimeEdit("Dec 18 14:", now: ref, calendar: cal))
+        precondition(!Capture.isPartialTimeEdit("Dec 18 banana", now: ref, calendar: cal))
+        let inlineTimed = Capture.parse("Call dentist due tomorrow 3:30pm", now: ref, calendar: cal)
+        precondition(inlineTimed.title == "Call dentist" && inlineTimed.hasTime && inlineTimed.due != nil)
+        let literalAt = Capture.parse("Meet at 3:30", now: ref, calendar: cal)
+        precondition(literalAt.title == "Meet at 3:30" && literalAt.due == nil)
+
+        // Sidecar persistence + reconciliation when an older writer changes Thing.due directly.
+        let store = Store(url: root.appendingPathComponent("sea.json"))
+        let savedMeta = DeadlineMeta(due: todayFivePM, hasTime: true, leadMinutes: 60)
+        try store.transact(beforeWrite: store.deadlineWrite(savedMeta, for: timed.id)) { $0.add(timed) }
+        let loadedDeadlines = try store.readDeadlines()
+        precondition(loadedDeadlines[timed.id] == savedMeta)
+        let shiftedDue = Sea.deadline(on: cal.date(byAdding: .day, value: 2, to: ref)!, calendar: cal)
+        try store.transact { $0.update(timed.id) { $0.due = shiftedDue } }
+        let reconciledDeadlines = try store.readDeadlines()
+        precondition(reconciledDeadlines[timed.id] == nil, "Mismatched due must reconcile stale sidecar metadata")
+
+        // Weather cloud dismissal and per-task / global toggle persistence without touching sea.json.
+        let savedShowClouds = UserDefaults.standard.object(forKey: SeaModel.showWeatherCloudsKey)
+        let savedHiddenClouds = UserDefaults.standard.object(forKey: SeaModel.hiddenCloudsKey)
+        defer {
+            if let savedShowClouds { UserDefaults.standard.set(savedShowClouds, forKey: SeaModel.showWeatherCloudsKey) }
+            else { UserDefaults.standard.removeObject(forKey: SeaModel.showWeatherCloudsKey) }
+            if let savedHiddenClouds { UserDefaults.standard.set(savedHiddenClouds, forKey: SeaModel.hiddenCloudsKey) }
+            else { UserDefaults.standard.removeObject(forKey: SeaModel.hiddenCloudsKey) }
+        }
+        UserDefaults.standard.removeObject(forKey: SeaModel.showWeatherCloudsKey)
+        UserDefaults.standard.removeObject(forKey: SeaModel.hiddenCloudsKey)
+        let cloudModel = SeaModel(store: store)
+        precondition(cloudModel.showWeatherClouds && !cloudModel.isCloudHidden(timed.id))
+        cloudModel.setCloudHidden(true, for: timed.id)
+        precondition(cloudModel.isCloudHidden(timed.id))
+        cloudModel.setCloudHidden(false, for: timed.id)
+        precondition(!cloudModel.isCloudHidden(timed.id))
+        cloudModel.showWeatherClouds = false
+        precondition(cloudModel.isCloudHidden(timed.id))
+        cloudModel.showWeatherClouds = true
+        precondition(!cloudModel.isCloudHidden(timed.id))
+        print("PASS: optional times, EOD start-of-day surfacing, sub-day sinking, 1-day curve, deadlines.json reconciliation, and cloud toggles all hold")
     }
 
     static func task(_ title: String, due: Date? = nil, pinned: Bool = true) -> Thing {
@@ -152,8 +275,10 @@ import SpriteKit
         let now = Date()
         let past = Date(timeIntervalSince1970: 1_768_000_000)
         let day = calendar.startOfDay(for: past)
-        let top = task("Map the upper harbor before the ferry departs", due: day.addingTimeInterval(3600), pinned: false)
-        let bottom = task("Ask about the breakwater repairs at the west pier", due: day.addingTimeInterval(21 * 3600))
+        var top = task("Map the upper harbor before the ferry departs", due: day.addingTimeInterval(3600), pinned: false)
+        var bottom = task("Ask about the breakwater repairs at the west pier", due: day.addingTimeInterval(21 * 3600))
+        top.calendarEventID = "cal-top-1"
+        bottom.calendarEventID = "cal-bottom-1"
         let unmatched = task("An undated task")
         try store.transact { $0.add(top); $0.add(bottom); $0.add(unmatched) }
         let seaBefore = try Data(contentsOf: store.url)
@@ -184,6 +309,9 @@ import SpriteKit
         let restored = try store.loadFile()
         precondition(restored.gone.isEmpty && restored.thing(top.id)?.pinned == false)
         precondition(restored.thing(top.id)?.due == liveDrag.top.due)
+        precondition(restored.thing(top.id)?.calendarEventID == "cal-top-1"
+                     && restored.thing(bottom.id)?.calendarEventID == "cal-bottom-1",
+                     "Group Undo must preserve Calendar event IDs")
         precondition(try! store.readBuoyStacks() == [stack])
 
         try store.transact { $0.update(bottom.id) { $0.pinned = false; $0.earlyDays = 1 } }
@@ -233,6 +361,19 @@ import SpriteKit
         precondition(Capture.date(from: "2w") == Capture.date(from: "in 2 weeks") && Capture.date(from: "1m") == Capture.date(from: "in 1 month"))
         precondition(Capture.date(from: "4 dec") != nil && Capture.date(from: "3x") == nil && Capture.date(from: "0d") == nil)
         precondition(Capture.parse("Rent due 3d").title == "Rent" && Capture.parse("Rent due 3d").due == Capture.date(from: "3d"))
+        // Month-end 1m / 1 month both use calendar months (Jan 31 -> Feb, not March).
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+        let jan31 = utc.date(from: DateComponents(year: 2026, month: 1, day: 31, hour: 12))!
+        let mShort = Capture.date(from: "1m", now: jan31, calendar: utc)!
+        let mLong = Capture.date(from: "1 month", now: jan31, calendar: utc)!
+        precondition(mShort == mLong && utc.component(.month, from: mShort) == 2, "1m and 1 month must land in February from Jan 31")
+        // Replacing an edited-invalid shorthand token removes its clause while keeping title, description, and markers.
+        let badTitle = Capture.parse("Rent due fri").inlineDue!
+        precondition(Capture.strippingInlineDue("Rent due frix", inlineDue: badTitle) == "Rent")
+        precondition(Capture.strippingInlineDue("Dentist due frix: bring card", inlineDue: Capture.parse("Dentist due fri: bring card").inlineDue!) == "Dentist: bring card")
+        precondition(Capture.strippingInlineDue("Call bank: ask fee due frix", inlineDue: Capture.parse("Call bank: ask fee due fri").inlineDue!) == "Call bank: ask fee")
+        precondition(Capture.strippingInlineDue("~ Idea due frix !", inlineDue: Capture.parse("~ Idea due fri !").inlineDue!) == "~ Idea !")
         print("PASS: stack-only writes, recorded calendar, exact live identity, stale-write cancellation, atomic settle/Undo, lazy pruning, and descriptions that follow settle/restore")
     }
 
@@ -587,7 +728,8 @@ import SpriteKit
         model.selectedID = first.id
         movePointer(23, 115)
         precondition(!ocean.headlampAim.followsBuoy && abs(ocean.headlampAim.point!.x - 23) < 0.1)
-        scroll(-90, 5); advance(85)
+        if mode == .popup { scroll(-90, 5) } else { scroll(-75, 4) }
+        advance(85)
         verifiesTarget(first)
         let before = ocean.headlampAim.point!
         movePointer(318, 360)
@@ -596,7 +738,8 @@ import SpriteKit
         advance(4)
         verifiesTarget(first)
         precondition(abs(ocean.headlampAim.point!.y - before.y) > 0.5)
-        scroll(-65, 2); advance(120)
+        if mode == .popup { scroll(-65, 2) } else { scroll(-20, 1) }
+        advance(120)
         verifiesTarget(first)
         let ship = descendents(ocean).compactMap { $0 as? SubmarineNode }.first!
         let target = ocean.headlampAim.point!, origin = ship.bowLensWorld
@@ -637,10 +780,121 @@ import SpriteKit
         model.update(first.id) { $0.kind = .task }
         advance(30)
         verifiesTarget(first)
-        scroll(90, 24); advance(45)
+        // Scrolling away so the selected buoy leaves the viewport returns the submarine to camera-relative patrol.
+        scroll(-140, 16); advance(120)
+        precondition(live(first).y < ocean.camY - live(first).r, "Test scroll must move selected buoy above the viewport")
+        precondition(!ocean.headlampAim.followsBuoy, "Offscreen selected buoy must not keep headlamp locked")
+        precondition(ship.y >= ocean.camY && ship.y <= ocean.camY + size.height, "Submarine must stay in the viewport when scrolling away")
+        scroll(90, 32); advance(60)
         if mode == .popup { scroll(90, 5); advance(55) }
         precondition(model.selectedID == first.id && !ocean.headlampAim.followsBuoy)
         print("PASS: \(mode) headlamp follows the live buoy through motion and scrolling, retargets, and returns to pointer aim")
+    }
+
+    @MainActor static func cloudsAndShark(_ root: URL) throws {
+        let prevShow = UserDefaults.standard.object(forKey: SeaModel.showWeatherCloudsKey)
+        let prevHidden = UserDefaults.standard.object(forKey: SeaModel.hiddenCloudsKey)
+        defer {
+            if let prevShow { UserDefaults.standard.set(prevShow, forKey: SeaModel.showWeatherCloudsKey) }
+            else { UserDefaults.standard.removeObject(forKey: SeaModel.showWeatherCloudsKey) }
+            if let prevHidden { UserDefaults.standard.set(prevHidden, forKey: SeaModel.hiddenCloudsKey) }
+            else { UserDefaults.standard.removeObject(forKey: SeaModel.hiddenCloudsKey) }
+        }
+        UserDefaults.standard.set(true, forKey: SeaModel.showWeatherCloudsKey)
+        UserDefaults.standard.removeObject(forKey: SeaModel.hiddenCloudsKey)
+
+        let store = Store(url: root.appendingPathComponent("sea.json"))
+        let stormy = task("Ship release", due: Date().addingTimeInterval(86_400), pinned: true)
+        let extra = task("Spare buoy", pinned: true)
+        try store.transact { $0.add(stormy); $0.add(extra) }
+
+        let model = SeaModel(store: store)
+        let size = SeaScene.popupSize
+        let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -5000, y: -5000), size: size),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.alphaValue = 0
+        let view = SeaView(frame: CGRect(origin: .zero, size: size))
+        window.contentView = view; window.orderFront(nil)
+        defer { window.orderOut(nil) }
+        let ocean = SeaScene(mode: .popup, model: model, size: size)
+        view.presentScene(ocean)
+
+        var now: TimeInterval = 1
+        func advance(_ frames: Int) { for _ in 0..<frames { now += 1 / 60; ocean.update(now) } }
+        func descendants(_ n: SKNode) -> [SKNode] { [n] + n.children.flatMap(descendants) }
+        func live(_ id: UUID) -> ThingNode? {
+            descendants(ocean).compactMap { $0 as? ThingNode }.first { $0.id == id }
+        }
+        func sharks() -> [SKNode] {
+            descendants(ocean).filter { $0.name == "shark" }
+        }
+        func send(_ type: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat) {
+            let local = ocean.convertPoint(toView: CGPoint(x: x, y: -y))
+            let event = NSEvent.mouseEvent(with: type, location: view.convert(local, to: nil), modifierFlags: [], timestamp: now,
+                                           windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+            switch type {
+            case .leftMouseDown: ocean.mouseDown(with: event)
+            case .leftMouseDragged: ocean.mouseDragged(with: event)
+            case .mouseMoved: ocean.hoverMoved(event)
+            default: ocean.mouseUp(with: event)
+            }
+        }
+
+        advance(60)
+        let stormyNode = live(stormy.id)!
+        precondition(!model.isCloudHidden(stormy.id) && stormyNode.cloudWorldRect != nil, "Dated surfaced task must show a weather cloud")
+
+        // 1. Drag weather cloud away horizontally past dismissal threshold.
+        let rect1 = stormyNode.cloudWorldRect!
+        send(.leftMouseDown, rect1.midX, rect1.midY)
+        send(.leftMouseDragged, rect1.midX + 75, rect1.midY - 8); advance(2)
+        send(.leftMouseUp, rect1.midX + 75, rect1.midY - 8); advance(45)
+        precondition(model.isCloudHidden(stormy.id), "Dragging a cloud away must hide it for that task")
+        precondition(stormyNode.cloudWorldRect == nil, "Dismissed weather cloud must disappear from the scene")
+
+        // 2. Restore the cloud and dismiss it with horizontal two-finger scroll over the cloud.
+        model.setCloudsHidden(false, for: [stormy.id])
+        advance(12)
+        let rect2 = stormyNode.cloudWorldRect!
+        send(.mouseMoved, rect2.midX, rect2.midY)
+        for i in 0..<6 {
+            if let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: 0, wheel2: 18, wheel3: 0) {
+                cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+                cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: i == 0 ? 1 : 2)
+                if let ev = NSEvent(cgEvent: cg) { ocean.scroll(ev) }
+            }
+            advance(1)
+        }
+        advance(45)
+        precondition(model.isCloudHidden(stormy.id), "Scrolling horizontally on a cloud must dismiss it")
+        precondition(stormyNode.cloudWorldRect == nil, "Scroll-dismissed weather cloud must hide")
+
+        // 3. Shark discard + Undo mid-approach cancels the shark and restores the buoy cleanly.
+        model.requestDrift(extra.id)
+        advance(2)   // consumes pendingDrift and launches shark (unless reduce-motion is enabled on host)
+        precondition(!model.things.contains { $0.id == extra.id } && model.gone.first?.id == extra.id && model.gone.first?.how == .drifted)
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            advance(12)  // mid-approach
+            precondition(sharks().count == 1, "Discard must launch a shark toward the discarded item")
+        }
+        model.undo()
+        advance(8)
+        precondition(model.things.contains { $0.id == extra.id } && model.gone.isEmpty, "Undo mid-approach must restore the discarded item")
+        precondition(sharks().isEmpty, "Undo mid-approach must cancel and remove the active shark")
+
+        // 4. Full shark swallow completion removes prey and cleans up the shark node.
+        model.requestDrift(extra.id)
+        advance(2)
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            precondition(sharks().count == 1, "Second discard must launch a shark")
+            advance(30)  // mid-swallow (~0.50s)
+            advance(80)  // exit complete (> 1.24s)
+        } else {
+            advance(30)
+        }
+        precondition(!model.things.contains { $0.id == extra.id } && model.gone.first?.how == .drifted)
+        precondition(live(extra.id) == nil && sharks().isEmpty, "Swallowed buoy and shark must both clean up after exit")
+        print("PASS: weather clouds drag and scroll away cleanly, and shark discard swallows prey cleanly with mid-approach Undo")
     }
 
 }

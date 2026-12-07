@@ -54,7 +54,7 @@ import UserNotifications
 
     private func refresh() {
         guard let model else { return }
-        scheduleNotifications(model.things)
+        scheduleNotifications(model)
         syncCalendar(model)
     }
 
@@ -78,7 +78,8 @@ import UserNotifications
         }
     }
 
-    private func scheduleNotifications(_ things: [Thing]) {
+    private func scheduleNotifications(_ model: SeaModel) {
+        let things = model.things
         notificationGeneration += 1
         let generation = notificationGeneration
         let prefix = notificationPrefix
@@ -86,16 +87,21 @@ import UserNotifications
         let requestsToAdd: [UNNotificationRequest]
         if notifyTasks || notifyIdeas {
             let upcoming = things
-                .filter { ($0.kind == .task ? notifyTasks : notifyIdeas) && !Sea.isUp($0, now: now) && !Sea.isTimeless($0) }
-                .map { ($0, Sea.surfacesAt($0)) }
-                .filter { $0.1 > now }
-                .sorted { $0.1 < $1.1 }
+                .compactMap { thing -> (Thing, DeadlineMeta?, Date)? in
+                    guard thing.kind == .task ? notifyTasks : notifyIdeas else { return nil }
+                    let meta = model.deadlineMeta(for: thing)
+                    guard !Sea.isUp(thing, meta: meta, now: now), !Sea.isTimeless(thing) else { return nil }
+                    let date = Sea.surfacesAt(thing, meta: meta)
+                    guard date > now else { return nil }
+                    return (thing, meta, date)
+                }
+                .sorted { $0.2 < $1.2 }
                 .prefix(60)                                     // macOS keeps a limited number of pending notifications
-            requestsToAdd = upcoming.map { thing, date in
+            requestsToAdd = upcoming.map { thing, meta, date in
                 let content = UNMutableNotificationContent()
                 content.title = "“\(thing.title)” surfaced"
                 if let due = thing.due {
-                    let phrase = Say.due(due, now: date)
+                    let phrase = Say.due(due, hasTime: Sea.hasTime(thing, meta: meta), now: date)
                     content.body = phrase.prefix(1).uppercased() + phrase.dropFirst() + "."
                 } else {
                     content.body = thing.kind == .idea ? "A creature came back up." : "It's back on the surface."
@@ -189,18 +195,28 @@ import UserNotifications
                 continue
             }
             let cal = Calendar.current
+            let meta = model.deadlineMeta(for: thing)
+            let hasTime = Sea.hasTime(thing, meta: meta)
             let day = cal.startOfDay(for: due)
-            let desiredNotes = "From Submarine. Surfaces \(Sea.leadDays(thing) == 0 ? "on the day" : "\(Sea.leadDays(thing)) days early")."
-            let desiredAlarm = Sea.surfacesAt(thing)
+            let desiredStart = hasTime ? due : day
+            let desiredEnd = hasTime ? due.addingTimeInterval(30 * 60) : day
+            let leadMins = Sea.leadMinutes(thing, meta: meta)
+            let leadPhrase = leadMins == 0
+                ? (hasTime ? "at the deadline" : "on the day")
+                : "\(Say.lead(leadMins, hasTime: hasTime)) early"
+            let desiredNotes = "From Submarine. Surfaces \(leadPhrase)."
+            let desiredAlarm = Sea.surfacesAt(thing, meta: meta, calendar: cal)
             if let existing {
                 let existingAlarms = existing.alarms ?? []
                 let alarmMatches = existingAlarms.count == 1
                     && existingAlarms[0].absoluteDate.map { abs($0.timeIntervalSince(desiredAlarm)) < 1 } == true
+                let datesMatch = hasTime
+                    ? (abs(existing.startDate.timeIntervalSince(desiredStart)) < 1 && abs(existing.endDate.timeIntervalSince(desiredEnd)) < 1)
+                    : (cal.isDate(existing.startDate, inSameDayAs: day) && cal.isDate(existing.endDate, inSameDayAs: day))
                 let unchanged = existing.calendar?.calendarIdentifier == calendar.calendarIdentifier
                     && existing.title == thing.title
-                    && existing.isAllDay
-                    && cal.isDate(existing.startDate, inSameDayAs: day)
-                    && cal.isDate(existing.endDate, inSameDayAs: day)
+                    && existing.isAllDay == !hasTime
+                    && datesMatch
                     && (existing.notes ?? "") == desiredNotes
                     && alarmMatches
                 if unchanged {
@@ -212,10 +228,10 @@ import UserNotifications
             let event = existing ?? EKEvent(eventStore: events)
             event.calendar = calendar
             event.title = thing.title
-            // In EventKit, an all-day event's endDate is inclusive of the final day (day 00:00 -> day 23:59:59).
-            event.isAllDay = true
-            event.startDate = day
-            event.endDate = day
+            // Timed deadlines mirror as 30-minute events at the deadline; date-only deadlines mirror as all-day events.
+            event.isAllDay = !hasTime
+            event.startDate = desiredStart
+            event.endDate = desiredEnd
             event.notes = desiredNotes
             event.alarms = [EKAlarm(absoluteDate: desiredAlarm)]
             do {
