@@ -3,6 +3,7 @@ import SpriteKit
 
 @main struct BuoyChecks {
     @MainActor static func main() throws {
+        setvbuf(stdout, nil, _IONBF, 0)   // CI shows how far it got before a failure
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("submarine-buoys-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         try storage(root.appendingPathComponent("storage"))
@@ -340,7 +341,9 @@ import SpriteKit
         try store.transact { $0.add(top); $0.add(bottom); $0.add(unmatched) }
         let seaBefore = try Data(contentsOf: store.url)
         try expectChanged { try store.linkBuoys(top: top, bottom: unmatched, now: now, calendar: calendar) }
-        try store.linkBuoys(top: top, bottom: bottom, now: now, calendar: calendar)
+        // Link the saved copies, as the app does: saving stamps `updated`, so an in-memory copy can be a second stale.
+        let savedPair = try store.loadFile()
+        try store.linkBuoys(top: savedPair.thing(top.id)!, bottom: savedPair.thing(bottom.id)!, now: now, calendar: calendar)
         let seaAfter = try Data(contentsOf: store.url)
         precondition(seaBefore == seaAfter)
         let stack = try store.readBuoyStacks()[0]
@@ -456,7 +459,8 @@ import SpriteKit
         var deep = task("Haul the tide charts", due: Date() + 86_400 * 3, pinned: false)
         deep.earlyDays = 0
         for thing in tops + bottoms + [loneA, loneB, deep] { try store.transact { $0.add(thing) } }
-        for (top, bottom) in zip(tops, bottoms) { try store.linkBuoys(top: top, bottom: bottom) }
+        let savedPairs = try store.loadFile()   // the saved copies, as the app links them (saving stamps `updated`)
+        for (top, bottom) in zip(tops, bottoms) { try store.linkBuoys(top: savedPairs.thing(top.id)!, bottom: savedPairs.thing(bottom.id)!) }
 
         let model = SeaModel(store: store)
         let viewport = CGRect(origin: CGPoint(x: -5000, y: -5000), size: SeaScene.popupSize)
