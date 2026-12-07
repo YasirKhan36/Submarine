@@ -680,7 +680,7 @@ struct Store {
     }
 
     /// Same as `transact`, also returning the post-write file stamp captured while still holding the lock.
-    /// `beforeWrite` runs under the same lock just before the sea file is written; if it throws, nothing is written.
+    /// `beforeWrite` runs under the same lock just before the sea file is written; if it throws, the sea file is untouched.
     @discardableResult
     func transactStamped<T>(beforeWrite: () throws -> Void = {}, _ body: (inout SeaFile) throws -> T) throws -> (result: T, file: SeaFile, stamp: FileStamp?) {
         try withSeaLock {
@@ -757,7 +757,13 @@ enum CommandLineTool {
             case "--list":
                 let sorted = try store.load().sorted { Sea.fathom($0) < Sea.fathom($1) }
                 if args.contains("--json") {
-                    let descriptions = try store.readDescriptions()
+                    let descriptions: [UUID: String]
+                    do {
+                        descriptions = try store.readDescriptions()
+                    } catch {
+                        descriptions = [:]
+                        FileHandle.standardError.write(Data("Couldn’t read descriptions.\n".utf8))
+                    }
                     let rows = sorted.map { t -> [String: Any] in
                         var r = row(t)
                         if let d = descriptions[t.id] { r["description"] = d }

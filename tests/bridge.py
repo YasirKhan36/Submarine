@@ -64,6 +64,28 @@ def main(executable, root):
     call(executable, env, "let_drift", thing="dentist")
     print("PASS: agents set, read and clear the one-line description separately from details")
 
+    sidecar = sea / "descriptions.json"
+    saved_sidecar = sidecar.read_bytes()
+    sidecar.unlink()
+    sidecar.mkdir()
+    listing = cli(executable, env, "--list", "--json")
+    assert listing.returncode == 0 and "descriptions" in listing.stderr, listing
+    assert "Renew passport" in {row["title"] for row in json.loads(listing.stdout)}
+    for tool, arguments in [("sea", {}), ("get", {"thing": "renew passport"})]:
+        text, err = call(executable, env, tool, **arguments)
+        assert not err and "Renew passport" in text and "read descriptions" in text, text
+    text, err = call(executable, env, "tell", thing="renew passport", title="Passport renewal", description="Bring a photo")
+    assert err and "unchanged" in text, text
+    assert "Renew passport" in cli(executable, env, "--list").stdout
+    sidecar.rmdir()
+    sidecar.write_bytes(saved_sidecar)
+    text, err = call(executable, env, "tell", thing="renew passport", title="Passport renewal", description="Bring a photo")
+    assert not err and "Passport renewal" in text, text
+    text, err = call(executable, env, "get", thing="passport renewal")
+    assert not err and "Description: Bring a photo" in text, text
+    call(executable, env, "tell", thing="passport renewal", title="Renew passport")
+    print("PASS: a broken description store preserves healthy reads and prevents a partial MCP rename")
+
     for kind in ("creature", "idea"):
         call(executable, env, "drop_in", title=f"Dated {kind}", kind=kind, due="in 3w")
         call(executable, env, "drop_in", title=f"Floating {kind}", kind=kind)

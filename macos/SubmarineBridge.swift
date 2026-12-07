@@ -104,15 +104,21 @@ final class MCPServer {
                 (kind == nil || t.kind == kind) && (which == "all" || (which == "surface") == Sea.isUp(t))
             }
             if shown.isEmpty { return things.isEmpty ? "The sea is empty." : "Nothing matches." }
-            let descriptions = try store.readDescriptions()
-            return shown.map { t in
-                let about = descriptions[t.id].map { " (\($0))" } ?? ""
+            let descriptions = try? store.readDescriptions()
+            var lines = shown.map { t in
+                let about = descriptions?[t.id].map { " (\($0))" } ?? ""
                 return "- [\(short(t))] \(t.kind.label): \(t.title)\(about) — \(Say.whereIs(t))"
-            }.joined(separator: "\n")
+            }
+            if descriptions == nil { lines.append("Couldn’t read descriptions.") }
+            return lines.joined(separator: "\n")
         case "get":
             let t = try one(a["thing"])
             var lines = ["\(t.kind.label): \(t.title) (id \(t.id.uuidString))"]
-            if let d = try store.readDescriptions()[t.id] { lines.append("Description: \(d)") }
+            if let descriptions = try? store.readDescriptions() {
+                if let description = descriptions[t.id] { lines.append("Description: \(description)") }
+            } else {
+                lines.append("Couldn’t read descriptions.")
+            }
             lines += [Say.whereIs(t),
                          "Buoyancy \(String(format: "%.2f", t.buoyancy)) (\(Say.buoyancyZone(t.buoyancy, kind: t.kind)))"]
             if t.due != nil { lines.append("Surfaces \(Sea.leadDays(t)) days before it's due") }
@@ -122,18 +128,32 @@ final class MCPServer {
         case "tell":
             let target = try one(a["thing"])
             let newDue = a.keys.contains("due") ? Optional(try due(a["due"])) : nil
-            let updated = try store.transact { file in
-                file.update(target.id) { t in
-                    if let title = a["title"] as? String, !title.isEmpty { t.title = title }
-                    if let k = kindArg(a["kind"]) { t.kind = k }
-                    if let b = a["buoyancy"] as? Double { t.buoyancy = min(1, max(0, b)); if t.due == nil && !t.pinned { t.sunkAt = .now } }
-                    if let newDue { t.due = newDue; if newDue == nil { t.sunkAt = .now } }
-                    if let early = a["early_days"] as? Int { t.earlyDays = max(0, early) }
-                    if let up = a["surface_now"] as? Bool { up ? Sea.surface(&t) : Sea.letSink(&t) }
-                }
-            }.result
-            guard let updated else { throw ToolProblem(message: "That thing is no longer in the sea.") }
-            if let d = a["description"] as? String { try store.setDescription(d, for: updated.id) }
+            let description = a["description"] as? String
+            var descriptionSaved = false
+            let updated: Thing
+            do {
+                updated = try store.transact(beforeWrite: {
+                    guard let description else { return }
+                    do {
+                        try store.descriptionWrite(description, for: target.id)()
+                        descriptionSaved = true
+                    } catch {
+                        throw ToolProblem(message: "Couldn’t save the description for item \(target.id). The task was unchanged.")
+                    }
+                }) { file in
+                    guard let changed = file.update(target.id, { t in
+                            if let title = a["title"] as? String, !title.isEmpty { t.title = title }
+                            if let k = kindArg(a["kind"]) { t.kind = k }
+                            if let b = a["buoyancy"] as? Double { t.buoyancy = min(1, max(0, b)); if t.due == nil && !t.pinned { t.sunkAt = .now } }
+                            if let newDue { t.due = newDue; if newDue == nil { t.sunkAt = .now } }
+                            if let early = a["early_days"] as? Int { t.earlyDays = max(0, early) }
+                            if let up = a["surface_now"] as? Bool { up ? Sea.surface(&t) : Sea.letSink(&t) }
+                    }) else { throw ToolProblem(message: "That thing is no longer in the sea.") }
+                    return changed
+                }.result
+            } catch where descriptionSaved {
+                throw ToolProblem(message: "Saved the description for item \(target.id), but couldn’t save its other changes. Retry by ID.")
+            }
             return "Updated \"\(updated.title)\": \(Say.whereIs(updated))."
         case "add_note":
             let target = try one(a["thing"])
