@@ -41,6 +41,6 @@ In **Connections**, choose whether you want to hear when a task or creature surf
 
 ## Calendar
 
-Turn on **Put tasks with deadlines in my calendar**, grant macOS Calendar access, then choose an existing calendar or use a new **Submarine** calendar. Each dated task gets an all-day event with an alert at its surfacing time. Submarine updates or removes that event as the task changes. Editing the calendar event does not edit the task.
+Turn on **Put tasks with deadlines in my calendar**, grant macOS Calendar access, then choose an existing calendar or use a new **Submarine** calendar. Each dated task gets an all-day event, or a 30-minute event when its deadline has a time, with an alert at its surfacing time. Submarine updates or removes that event as the task changes. Editing the calendar event does not edit the task.
 
 Google calendars appear in the same picker once you add the account under **System Settings → Internet Accounts**.

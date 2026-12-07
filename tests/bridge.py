@@ -54,6 +54,38 @@ def main(executable, root):
     assert rows["Tide synth"]["kind"] == "idea" and not rows["Tide synth"]["up"], rows
     print("PASS: drop_in places things from what the agent told it, and records who dropped them in")
 
+    text, err = call(executable, env, "drop_in", title="Dentist", description="bring the insurance card", notes="Front desk asked for the new card")
+    assert not err, text
+    text, err = call(executable, env, "get", thing="dentist")
+    assert "Description: bring the insurance card" in text and "Details:\nFront desk" in text, text
+    text, err = call(executable, env, "tell", thing="dentist", description="")
+    text, err = call(executable, env, "get", thing="dentist")
+    assert "Description:" not in text, text
+    call(executable, env, "let_drift", thing="dentist")
+    print("PASS: agents set, read and clear the one-line description separately from details")
+
+    sidecar = sea / "descriptions.json"
+    saved_sidecar = sidecar.read_bytes()
+    sidecar.unlink()
+    sidecar.mkdir()
+    listing = cli(executable, env, "--list", "--json")
+    assert listing.returncode == 0 and "descriptions" in listing.stderr, listing
+    assert "Renew passport" in {row["title"] for row in json.loads(listing.stdout)}
+    for tool, arguments in [("sea", {}), ("get", {"thing": "renew passport"})]:
+        text, err = call(executable, env, tool, **arguments)
+        assert not err and "Renew passport" in text and "read descriptions" in text, text
+    text, err = call(executable, env, "tell", thing="renew passport", title="Passport renewal", description="Bring a photo")
+    assert err and "unchanged" in text, text
+    assert "Renew passport" in cli(executable, env, "--list").stdout
+    sidecar.rmdir()
+    sidecar.write_bytes(saved_sidecar)
+    text, err = call(executable, env, "tell", thing="renew passport", title="Passport renewal", description="Bring a photo")
+    assert not err and "Passport renewal" in text, text
+    text, err = call(executable, env, "get", thing="passport renewal")
+    assert not err and "Description: Bring a photo" in text, text
+    call(executable, env, "tell", thing="passport renewal", title="Renew passport")
+    print("PASS: a broken description store preserves healthy reads and prevents a partial MCP rename")
+
     for kind in ("creature", "idea"):
         call(executable, env, "drop_in", title=f"Dated {kind}", kind=kind, due="in 3w")
         call(executable, env, "drop_in", title=f"Floating {kind}", kind=kind)
@@ -96,6 +128,35 @@ def main(executable, root):
     assert not err and "Surfaces " in text and "due tomorrow" in text, text
     rows = {r["title"]: r for r in json.loads(cli(executable, env, "--list", "--json").stdout)}
     assert not rows["Submit forms"]["up"] and rows["Submit forms"]["earlyDays"] == 0, rows["Submit forms"]
+
+    text, err = call(executable, env, "drop_in", title="Flight check-in", due="tomorrow 3pm", early_minutes=60)
+    assert not err and "due tomorrow" in text, text
+    text, err = call(executable, env, "get", thing="Flight check-in")
+    assert not err and "1h before the deadline" in text, text
+    rows = {r["title"]: r for r in json.loads(cli(executable, env, "--list", "--json").stdout)}
+    assert rows["Flight check-in"]["hasTime"] is True and rows["Flight check-in"].get("leadMinutes") == 60, rows["Flight check-in"]
+    text, err = call(executable, env, "tell", thing="Flight check-in", due="none")
+    assert not err, text
+    rows = {r["title"]: r for r in json.loads(cli(executable, env, "--list", "--json").stdout)}
+    assert "due" not in rows["Flight check-in"], rows["Flight check-in"]
+    call(executable, env, "let_drift", thing="Flight check-in")
+
+    # Regression: MCP tell(surface_now=false) on a surfaced timed task with early_days=1 due in 5h must clear
+    # earlyDays in sea.json so it agrees with the newly lowered sub-day leadMinutes in deadlines.json.
+    call(executable, env, "drop_in", title="Sprint demo", due="in 5 hours", early_days=1)
+    call(executable, env, "tell", thing="Sprint demo", surface_now=False)
+    sea_raw = json.loads((sea / "sea.json").read_text())
+    demo_raw = next(t for t in sea_raw["things"] if t["title"] == "Sprint demo")
+    assert "earlyDays" not in demo_raw and not demo_raw.get("pinned", False), demo_raw
+    rows = {r["title"]: r for r in json.loads(cli(executable, env, "--list", "--json").stdout)}
+    assert not rows["Sprint demo"]["up"] and rows["Sprint demo"].get("hasTime") is True and rows["Sprint demo"].get("leadMinutes", 0) > 0, rows["Sprint demo"]
+    # Regression (F12): moving a timed deadline with a sub-day lead to a date-only deadline drops the timed lead
+    # rather than leaving hasTime=false, leadMinutes=0 (which would surface at 23:59:59).
+    call(executable, env, "tell", thing="Sprint demo", due="in 14 days")
+    rows = {r["title"]: r for r in json.loads(cli(executable, env, "--list", "--json").stdout)}
+    assert rows["Sprint demo"].get("hasTime") is False and "leadMinutes" not in rows["Sprint demo"], rows["Sprint demo"]
+    call(executable, env, "let_drift", thing="Sprint demo")
+    print("PASS: MCP supports timed deadlines with early_minutes and reconciles clearing back to undated")
     print("PASS: MCP drop_in says 'due tomorrow' and tell(surface_now=false) sinks a deadline-surfaced task")
 
     seen = json.loads((sea / "connections.json").read_text())["seen"]

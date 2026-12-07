@@ -51,7 +51,7 @@ enum Tip: String, CaseIterable, Identifiable {
         didSet { if open { openedCurrent = true } }
     }
     private var openedCurrent = UserDefaults.standard.bool(forKey: "TipOpen")
-    @Published var anchor = CGPoint(x: 180, y: 210)
+    @Published var anchor = CGPoint(x: SeaScene.popupSize.width / 2, y: 210)
     @Published var enabled: Bool { didSet { defaults.set(!enabled, forKey: "tipsOff"); if !enabled { current = nil } } }
     private let defaults = UserDefaults.standard
     private var observers: [NSObjectProtocol] = []
@@ -143,7 +143,7 @@ struct TipCard: View {
     var body: some View {
         GeometryReader { box in
             if let tip = tips.current, tips.open {
-                let x = min(max(tips.anchor.x, width / 2 + 10), box.size.width - width / 2 - 10)
+                let x = min(max(tips.anchor.x, width / 2 + 12), box.size.width - width / 2 - 12)
                 VStack(spacing: 0) {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: tip.symbol).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Ink.brass)
@@ -157,7 +157,7 @@ struct TipCard: View {
                         }
                         .buttonStyle(.plain).help("Roll it up").accessibilityLabel("Close tip")
                     }
-                    .padding(.leading, 11).padding(.trailing, 6).padding(.vertical, 9)
+                    .padding(.leading, 13).padding(.trailing, 8).padding(.vertical, 10)
                     .frame(width: width)
                     .background(Ink.glass, in: RoundedRectangle(cornerRadius: 12))
                     .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.brass.opacity(0.32), lineWidth: 0.9))
@@ -183,7 +183,7 @@ private struct Triangle: Shape {
 
 // MARK: - Welcome
 
-/// Three short pages: what it is, where it lives, two choices. Skippable from the first page.
+/// Three short pages: what it is, where it lives, and preferences. Skippable from the first page.
 struct WelcomeView: View {
     var iconVisible: () -> Bool
     var connect: () -> Void
@@ -191,6 +191,7 @@ struct WelcomeView: View {
     @State private var page = UserDefaults.standard.integer(forKey: "WelcomePage")
     @State private var openAtLogin = LaunchAtLogin.isEnabled
     @ObservedObject private var tips = Tips.shared
+    @ObservedObject private var soundEffects = SoundEffects.shared
     private let pages = 3
 
     var body: some View {
@@ -276,13 +277,15 @@ struct WelcomeView: View {
 
     private var choices: some View {
         VStack(spacing: 22) {
-            heading("Two quick choices", "You can change either of these later in Settings.")
+            heading("Set up Submarine", "You can change these later in Settings.")
             VStack(spacing: 0) {
                 choiceRow("Open Submarine when I sign in", detail: "So the periscope is always there.", isOn: $openAtLogin)
                     .disabled(!LaunchAtLogin.isSupported)
                     .onChange(of: openAtLogin) { try? LaunchAtLogin.setEnabled(openAtLogin) }
                 Divider().overlay(Ink.hairline).padding(.horizontal, 14)
                 choiceRow("Show me short tips as I go", detail: "A few one-time hints, then they're gone.", isOn: $tips.enabled)
+                Divider().overlay(Ink.hairline).padding(.horizontal, 14)
+                choiceRow("Sound effects", detail: "A livelier sea.", isOn: $soundEffects.enabled)
             }
             .background(Ink.card, in: RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(Ink.hairline))
@@ -511,6 +514,16 @@ struct StatusCallout: View {
         }
     }
 
+    private enum MoveError: LocalizedError {
+        case stillRunning
+        var errorDescription: String? {
+            switch self {
+            case .stillRunning:
+                return "Quit the open copy of Submarine before moving this one to Applications."
+            }
+        }
+    }
+
     private static func move() throws {
         let fm = FileManager.default
         let isMoveTest = ProcessInfo.processInfo.environment["SUBMARINE_MOVE_TEST"] != nil
@@ -522,8 +535,9 @@ struct StatusCallout: View {
         let staged = folder.appendingPathComponent(".Submarine-moving-\(UUID().uuidString).app")
         defer { try? fm.removeItem(at: staged) }
         try fm.copyItem(at: bundleURL, to: staged)
-        // Clear quarantine on the staged copy (matching LetsMove) so reopening from Applications does not
-        // trap the moved bundle under AppTranslocation. The user has already passed Gatekeeper to open us.
+        // Clear quarantine on the staged copy, as LetsMove does. The user already passed Gatekeeper to open this
+        // copy; left quarantined, a bundle that Finder didn't move launches under App Translocation from a random
+        // read-only path, where this check thinks it's still outside Applications and Sparkle refuses to update it.
         let xattr = Process()
         xattr.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
         xattr.arguments = ["-dr", "com.apple.quarantine", staged.path]
@@ -546,6 +560,9 @@ struct StatusCallout: View {
             let deadline = Date().addingTimeInterval(2.0)
             while Date() < deadline && others.contains(where: { !$0.isTerminated }) {
                 RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+            }
+            if others.contains(where: { !$0.isTerminated }) {
+                throw MoveError.stillRunning
             }
         }
         if fm.fileExists(atPath: destination.path) {

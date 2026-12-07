@@ -29,7 +29,7 @@ The first time Submarine opens, a short three-page welcome greets you. You can s
 
 - **Where to find it:** Look for the small submarine icon in the menu bar at the top of your screen. Click it to open your sea, and click away to tuck it back out of sight. You can also search for **Submarine** in **Spotlight** (**⌘Space**) to open the app.
 - **Crowded menu bar (MacBooks with a camera notch):** If macOS hides the icon because the top bar is full, the welcome screen notices and walks you through either holding **⌘** while dragging other menu bar icons aside to make room, or opening Submarine from **Spotlight** (**⌘Space**).
-- **Two quick choices:** On the last page you can choose whether Submarine should open when you sign in (off by default) and whether to show short tips as you go (on by default). From there, you can also open **Connections** to set up Claude Desktop, Codex, or Claude Code.
+- **Three quick choices:** On the last page you can choose whether Submarine should open when you sign in (off by default), whether to keep quiet sound effects enabled (on by default), and whether to show short tips as you go (on by default). From there, you can also open **Connections** to set up Claude Desktop, Codex, or Claude Code.
 - **Floating tips:** As you start using Submarine, up to five short one-time tips drift across the surface as a message in a bottle. Click a bottle to read the hint. The first one shows you how to drop in a task, and the second teaches you to throw that bottle to the birds by dragging it up into the sky. Once you have read a tip, its bottle stays until you move on (open the hatch, dive, open the full window, or close the popup), and then that tip never comes back. You can also throw any bottle away the same way; throwing the first one counts as learning how, so the second tip is skipped. You can turn tips off or replay them from **Settings → Getting started**.
 
 <p>
@@ -61,11 +61,16 @@ Building on your own Mac signs the app locally, so macOS will open it straight a
 
 ## Updating Submarine
 
-Your tasks and creatures are stored separately from the app, so updating never touches them.
+Your sea and preferences are stored separately from the app. Replacing the app preserves them.
 
-- **Disk image:** Quit Submarine, open the latest `.dmg`, drag the app onto **Applications**, and choose **Replace**.
-- **Homebrew:** `brew upgrade --cask submarine`
-- **From source:** `git pull && bash macos/install.sh`
+- **From v1.0.0** — Quit Submarine, open the newer release’s DMG, drag the app to **Applications**, and choose **Replace**. Homebrew users can run `brew update && brew upgrade --cask submarine` once that release is available in the tap.
+- **From a release with in-app updates** — Choose **Submarine → Check for Updates…** or use the button in **Settings**. Sparkle verifies the feed and download. Confirm **Install Update**, then **Install and Relaunch**. Automatic checks are on by default; updates download in the background and install on restart or the next quit. The **Check for updates automatically** setting controls periodic checks. Checks request release information from GitHub and send no sea contents or task activity.
+- **Homebrew** — The explicit upgrade command still works with updater-enabled releases. Homebrew can list the version it installed separately from the version in **Submarine → Settings**.
+- **From source** — Run `git pull && bash macos/install.sh`. Ordinary source builds use the release link in Settings.
+
+If macOS requests approval or the app is still in Downloads or on a mounted disk image, use Finder to install the official DMG in **Applications** and follow the first-open instructions above. If Calendar asks for access again, review it in **System Settings → Privacy & Security → Calendars** and confirm the chosen calendar in Submarine’s **Connections** tab.
+
+A running MCP connection can continue using the old server process after the app is replaced. Reconnect or restart the MCP host when you want it to use the new version. The launcher path in the host’s configuration stays the same.
 
 ## Uninstalling Submarine
 
@@ -88,7 +93,7 @@ bash macos/install.sh --uninstall    # if built from source (add --applications 
 
 Uninstalling the app leaves your sea behind in case you reinstall later. Everything Submarine saves lives in two places:
 
-- Your sea file (and optional MCP launcher): `~/Library/Application Support/Submarine`
+- Your sea file, buoy stacks, descriptions, and optional MCP launcher: `~/Library/Application Support/Submarine`
 - Your preferences: `~/Library/Preferences/local.submarine.plist`
 
 To remove everything cleanly:

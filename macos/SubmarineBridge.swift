@@ -87,46 +87,154 @@ final class MCPServer {
             guard let title = (a["title"] as? String)?.trimmingCharacters(in: .whitespaces), !title.isEmpty else { throw ToolProblem(message: "drop_in needs a title.") }
             var t = Thing(title: title)
             t.kind = kindArg(a["kind"]) ?? .task
-            t.due = try due(a["due"])     // before the default: a dated creature keeps its date's timing
+            let parsedDue = try due(a["due"])     // before the default: a dated creature keeps its date's timing
+            t.due = parsedDue?.date
             t.buoyancy = (a["buoyancy"] as? Double).map { min(1, max(0, $0)) } ?? Sea.defaultBuoyancy(kind: t.kind, dated: t.due != nil)
-            if let early = a["early_days"] as? Int { t.earlyDays = max(0, early) }
+            var leadMinutes: Int? = nil
+            if let earlyMins = a["early_minutes"] as? Int {
+                leadMinutes = min(Sea.maxLeadMinutes, max(0, earlyMins))
+                t.earlyDays = nil
+            } else if let early = a["early_days"] as? Int {
+                t.earlyDays = min(Sea.maxLeadDays, max(0, early))
+            }
             t.pinned = (a["surface_now"] as? Bool) ?? (t.kind == .task && t.due == nil && a["buoyancy"] == nil)
             if let notes = a["notes"] as? String { t.notes = notes }
             t.source = client
-            try store.transact { $0.add(t) }
-            return "Dropped in \(t.kind.label.lowercased()) \"\(t.title)\" (id \(short(t))): \(Say.whereIs(t))."
+            let d = Store.cleanDescription(a["description"] as? String ?? "")
+            let deadlineMeta: DeadlineMeta? = t.due.flatMap { dueDate in
+                let hasTime = parsedDue?.hasTime == true
+                return (hasTime || leadMinutes != nil) ? DeadlineMeta(due: dueDate, hasTime: hasTime, leadMinutes: leadMinutes) : nil
+            }
+            let beforeWrite: () throws -> Void = {
+                if !d.isEmpty { try self.store.descriptionWrite(d, for: t.id)() }
+                if let deadlineMeta { try self.store.deadlineWrite(deadlineMeta, for: t.id)() }
+            }
+            try store.transact(beforeWrite: beforeWrite) { $0.add(t) }
+            return "Dropped in \(t.kind.label.lowercased()) \"\(t.title)\" (id \(short(t))): \(Say.whereIs(t, meta: deadlineMeta))."
         case "sea":
-            let things = try store.load().sorted { Sea.fathom($0) < Sea.fathom($1) }
+            let deadlines = (try? store.readDeadlines()) ?? [:]
+            let things = try store.load().sorted { Sea.fathom($0, meta: deadlines[$0.id]) < Sea.fathom($1, meta: deadlines[$1.id]) }
             let which = a["where"] as? String ?? "all"
             let kind = kindArg(a["kind"])
             let shown = things.filter { t in
-                (kind == nil || t.kind == kind) && (which == "all" || (which == "surface") == Sea.isUp(t))
+                (kind == nil || t.kind == kind) && (which == "all" || (which == "surface") == Sea.isUp(t, meta: deadlines[t.id]))
             }
             if shown.isEmpty { return things.isEmpty ? "The sea is empty." : "Nothing matches." }
-            return shown.map { "- [\(short($0))] \($0.kind.label): \($0.title) — \(Say.whereIs($0))" }.joined(separator: "\n")
+            let descriptions = try? store.readDescriptions()
+            var lines = shown.map { t in
+                let about = descriptions?[t.id].map { " (\($0))" } ?? ""
+                return "- [\(short(t))] \(t.kind.label): \(t.title)\(about) — \(Say.whereIs(t, meta: deadlines[t.id]))"
+            }
+            if descriptions == nil { lines.append("Couldn’t read descriptions.") }
+            return lines.joined(separator: "\n")
         case "get":
             let t = try one(a["thing"])
-            var lines = ["\(t.kind.label): \(t.title) (id \(t.id.uuidString))", Say.whereIs(t),
+            let deadlines = (try? store.readDeadlines()) ?? [:]
+            let meta = deadlines[t.id]
+            var lines = ["\(t.kind.label): \(t.title) (id \(t.id.uuidString))"]
+            if let descriptions = try? store.readDescriptions() {
+                if let description = descriptions[t.id] { lines.append("Description: \(description)") }
+            } else {
+                lines.append("Couldn’t read descriptions.")
+            }
+            lines += [Say.whereIs(t, meta: meta),
                          "Buoyancy \(String(format: "%.2f", t.buoyancy)) (\(Say.buoyancyZone(t.buoyancy, kind: t.kind)))"]
-            if t.due != nil { lines.append("Surfaces \(Sea.leadDays(t)) days before it's due") }
+            if t.due != nil {
+                let hasTime = Sea.hasTime(t, meta: meta)
+                let mins = Sea.leadMinutes(t, meta: meta)
+                if mins == 0 {
+                    lines.append(hasTime ? "Surfaces at the deadline" : "Surfaces on the day")
+                } else {
+                    lines.append("Surfaces \(Say.lead(mins, hasTime: hasTime)) before the deadline")
+                }
+            }
             if let s = t.source { lines.append("Dropped in by \(s)") }
-            if !t.notes.isEmpty { lines.append("Notes:\n\(t.notes)") }
+            if !t.notes.isEmpty { lines.append("Details:\n\(t.notes)") }
             return lines.joined(separator: "\n")
         case "tell":
             let target = try one(a["thing"])
-            let newDue = a.keys.contains("due") ? Optional(try due(a["due"])) : nil
-            let updated = try store.transact { file in
-                file.update(target.id) { t in
-                    if let title = a["title"] as? String, !title.isEmpty { t.title = title }
-                    if let k = kindArg(a["kind"]) { t.kind = k }
-                    if let b = a["buoyancy"] as? Double { t.buoyancy = min(1, max(0, b)); if t.due == nil && !t.pinned { t.sunkAt = .now } }
-                    if let newDue { t.due = newDue; if newDue == nil { t.sunkAt = .now } }
-                    if let early = a["early_days"] as? Int { t.earlyDays = max(0, early) }
-                    if let up = a["surface_now"] as? Bool { up ? Sea.surface(&t) : Sea.letSink(&t) }
+            let newDue: (date: Date, hasTime: Bool)?? = a.keys.contains("due") ? Optional(try due(a["due"])) : nil
+            let description = a["description"] as? String
+            // The deadline's metadata is worked out under the sea lock, from the thing and its sidecar entry as they stand
+            // then: another writer may have changed the deadline while this call waited for the lock.
+            var normalizedMeta: DeadlineMeta?
+            var metaChanged = false
+            let updated: Thing = try store.transact(beforeWrite: {
+                if let description {
+                    do {
+                        try store.descriptionWrite(description, for: target.id)()
+                    } catch {
+                        throw ToolProblem(message: "Couldn’t save the description for item \(target.id). The task was unchanged.")
+                    }
                 }
+                if metaChanged {
+                    try store.deadlineWrite(normalizedMeta, for: target.id)()
+                }
+            }) { file in
+                guard let current = file.things.first(where: { $0.id == target.id }) else {
+                    throw ToolProblem(message: "That thing is no longer in the sea.")
+                }
+                let existingMeta = try store.loadDeadlinesLocked()[target.id]
+                var preview = current
+                var nextMeta: DeadlineMeta? = existingMeta?.reconciled(with: current)
+                if let b = a["buoyancy"] as? Double {
+                    preview.buoyancy = min(1, max(0, b))
+                    if preview.due == nil && !preview.pinned { preview.sunkAt = .now }
+                }
+                if let newDue {
+                    preview.due = newDue?.date
+                    if let resolved = newDue {
+                        if resolved.hasTime {
+                            nextMeta = DeadlineMeta(due: resolved.date, hasTime: true, leadMinutes: nextMeta?.leadMinutes)
+                        } else if nextMeta?.hasTime == false, let lead = nextMeta?.leadMinutes {
+                            nextMeta = DeadlineMeta(due: resolved.date, hasTime: false, leadMinutes: lead)
+                        } else {
+                            nextMeta = nil
+                        }
+                    } else {
+                        preview.earlyDays = nil
+                        preview.sunkAt = .now
+                        nextMeta = nil
+                    }
+                }
+                if let earlyMins = a["early_minutes"] as? Int, let d = preview.due {
+                    preview.earlyDays = nil
+                    nextMeta = DeadlineMeta(due: d, hasTime: nextMeta?.hasTime == true, leadMinutes: min(Sea.maxLeadMinutes, max(0, earlyMins)))
+                } else if let early = a["early_days"] as? Int {
+                    preview.earlyDays = min(Sea.maxLeadDays, max(0, early))
+                    if let d = preview.due, nextMeta?.hasTime == true {
+                        nextMeta = DeadlineMeta(due: d, hasTime: true, leadMinutes: nil)
+                    } else {
+                        nextMeta = nil
+                    }
+                }
+                let preSinkMeta = nextMeta
+                if let up = a["surface_now"] as? Bool {
+                    if up { Sea.surface(&preview) } else { Sea.letSink(&preview, meta: &nextMeta) }
+                }
+                normalizedMeta = nextMeta?.reconciled(with: preview)
+                metaChanged = normalizedMeta != existingMeta
+                guard let changed = file.update(target.id, { t in
+                        if let title = a["title"] as? String, !title.isEmpty { t.title = title }
+                        if let k = kindArg(a["kind"]) { t.kind = k }
+                        if let b = a["buoyancy"] as? Double { t.buoyancy = min(1, max(0, b)); if t.due == nil && !t.pinned { t.sunkAt = .now } }
+                        if let newDue {
+                            t.due = newDue?.date
+                            if newDue == nil { t.earlyDays = nil; t.sunkAt = .now }
+                        }
+                        if a["early_minutes"] as? Int != nil {
+                            t.earlyDays = nil
+                        } else if let early = a["early_days"] as? Int {
+                            t.earlyDays = min(Sea.maxLeadDays, max(0, early))
+                        }
+                        if let up = a["surface_now"] as? Bool {
+                            var m = preSinkMeta
+                            up ? Sea.surface(&t) : Sea.letSink(&t, meta: &m)
+                        }
+                }) else { throw ToolProblem(message: "That thing is no longer in the sea.") }
+                return changed
             }.result
-            guard let updated else { throw ToolProblem(message: "That thing is no longer in the sea.") }
-            return "Updated \"\(updated.title)\": \(Say.whereIs(updated))."
+            return "Updated \"\(updated.title)\": \(Say.whereIs(updated, meta: normalizedMeta))."
         case "add_note":
             let target = try one(a["thing"])
             guard let note = (a["note"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty else { throw ToolProblem(message: "add_note needs a note.") }
@@ -154,40 +262,47 @@ final class MCPServer {
         throw ToolProblem(message: "More than one thing matches \"\(q)\": " + matches.map { "\($0.title) [\(short($0))]" }.joined(separator: ", ") + ". Use the id.")
     }
 
-    /// Accepts ISO dates ("2026-12-18") or the same phrases as the hatch ("fri", "tomorrow", "in 2w", "dec 18"). "none" clears.
-    private func due(_ value: Any?) throws -> Date? {
+    /// Accepts ISO dates/timestamps ("2026-12-18", "2026-12-18T15:00:00Z") or the same phrases as the hatch
+    /// ("fri 3pm", "tomorrow", "in 2h", "dec 18 14:30"). "none" clears.
+    private func due(_ value: Any?) throws -> (date: Date, hasTime: Bool)? {
         guard let text = value as? String, !text.isEmpty, text.lowercased() != "none" else { return nil }
-        if let date = ISO8601DateFormatter().date(from: text) { return date }
+        if let date = ISO8601DateFormatter().date(from: text) { return (date, true) }
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = isoFrac.date(from: text) { return (date, true) }
         let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd"
-        if let day = f.date(from: text) { return Sea.deadline(on: day) }
-        if let date = Capture.date(from: text) { return date }
-        throw ToolProblem(message: "Couldn't read the date \"\(text)\". Try 2026-12-18, fri, tomorrow, or in 2w.")
+        if let day = f.date(from: text) { return (Sea.deadline(on: day), false) }
+        if let resolved = Capture.deadline(from: text) { return resolved }
+        throw ToolProblem(message: "Couldn't read the deadline \"\(text)\". Try 2026-12-18, fri 3pm, tomorrow, or in 2h.")
     }
 
     static let thingParam: [String: Any] = ["type": "string", "description": "The thing's title (or part of it) or its id."]
     static let tools: [[String: Any]] = [
         ["name": "drop_in", "description": "Drop a task or a creature (an idea) into the person's Submarine sea. Submarine decides where it sits from what you tell it.",
          "inputSchema": ["type": "object", "required": ["title"], "properties": [
-            "title": ["type": "string"],
-            "kind": ["type": "string", "enum": ["task", "creature", "idea"], "description": "task (default), or creature for an idea (\"idea\" also works). A creature with no due date rests in the Still Deep by default."],
+            "title": ["type": "string", "description": "A short title, two to five words, that reads at a glance on a buoy (\"Renew passport\", \"Email Prof Chen\"). Say what it is about in description, and anything longer in notes."],
+            "description": ["type": "string", "description": "One line under the title, shown when the person clicks the buoy (\"ask about the thesis extension\"). Up to 120 characters."],
+            "kind": ["type": "string", "enum": ["task", "creature", "idea"], "description": "task (default), or creature for an idea (\"idea\" also works). A creature with no deadline rests in the Still Deep by default."],
             "buoyancy": ["type": "number", "minimum": 0, "maximum": 1, "description": "How much it matters. 1 = comes back tomorrow, 0.67 ≈ a week, 0.42 ≈ a month, 0.26 ≈ three months. 0.25 or less rests in the Still Deep with no return date, until the person goes and gets it; for a creature, just above 0.2 up to 0.25 makes it a floater, a curious one that wanders up for a look around. Omit for the default."],
-            "due": ["type": "string", "description": "Optional deadline: 2026-12-18, fri, tomorrow, in 2w, dec 18."],
+            "due": ["type": "string", "description": "Optional deadline (with optional time): 2026-12-18, fri 3pm, tomorrow 14:30, in 2h, dec 18."],
             "early_days": ["type": "integer", "minimum": 0, "description": "Surface this many days before the deadline. Omit to let buoyancy decide."],
+            "early_minutes": ["type": "integer", "minimum": 0, "description": "Surface this many minutes before a timed deadline (e.g. 30, 60, 180, or 0 for at the deadline)."],
             "surface_now": ["type": "boolean", "description": "Keep it on the surface now."],
-            "notes": ["type": "string"],
+            "notes": ["type": "string", "description": "Details: longer notes, context, links. Shown in the inspector."],
          ]]],
         ["name": "sea", "description": "See what's in the sea: what's on the surface now and what comes back when.",
          "inputSchema": ["type": "object", "properties": [
             "where": ["type": "string", "enum": ["all", "surface", "deep"]],
             "kind": ["type": "string", "enum": ["task", "creature", "idea"]],
          ]]],
-        ["name": "get", "description": "Everything about one thing, including its notes.",
+        ["name": "get", "description": "Everything about one thing, including its description and details.",
          "inputSchema": ["type": "object", "required": ["thing"], "properties": ["thing": thingParam]]],
-        ["name": "tell", "description": "Change what the person told Submarine about a thing (title, kind, buoyancy, deadline, how early to surface, keep on surface). Submarine re-places it.",
+        ["name": "tell", "description": "Change what the person told Submarine about a thing (title, description, kind, buoyancy, deadline, how early to surface, keep on surface). Submarine re-places it.",
          "inputSchema": ["type": "object", "required": ["thing"], "properties": [
-            "thing": thingParam, "title": ["type": "string"], "kind": ["type": "string", "enum": ["task", "creature", "idea"]],
-            "buoyancy": ["type": "number", "minimum": 0, "maximum": 1], "due": ["type": "string", "description": "A date, or \"none\" to remove the deadline."],
-            "early_days": ["type": "integer", "minimum": 0], "surface_now": ["type": "boolean"],
+            "thing": thingParam, "title": ["type": "string", "description": "A short title, two to five words."],
+            "description": ["type": "string", "description": "One line under the title. An empty string removes it."], "kind": ["type": "string", "enum": ["task", "creature", "idea"]],
+            "buoyancy": ["type": "number", "minimum": 0, "maximum": 1], "due": ["type": "string", "description": "A deadline with optional time, or \"none\" to remove the deadline."],
+            "early_days": ["type": "integer", "minimum": 0], "early_minutes": ["type": "integer", "minimum": 0], "surface_now": ["type": "boolean"],
          ]]],
         ["name": "add_note", "description": "Append a dated note to a thing (for exploring an idea, or recording progress).",
          "inputSchema": ["type": "object", "required": ["thing", "note"], "properties": ["thing": thingParam, "note": ["type": "string"]]]],

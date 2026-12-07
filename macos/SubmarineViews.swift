@@ -6,8 +6,14 @@ import SwiftUI
 // MARK: - Shared state for the popup, the window, and both seas
 
 @MainActor final class SeaModel: ObservableObject {
-    struct LastGone { let thing: Thing; let how: Gone.How }
-    struct Arrival { let external: Bool; var shown = false }
+    struct LastGone {
+        let thing: Thing
+        let how: Gone.How
+        var stack: BuoyStackSettlement? = nil
+        /// The buoy that rode on top, so the toast can name both.
+        var rider: Thing? = nil
+    }
+    struct Arrival { let external: Bool; var captureSource: SeaScene.Mode? = nil; let generation = UUID(); var consumed: Set<Int> = [] }
 
     private struct PendingPatch {
         var kind: Kind?
@@ -42,18 +48,80 @@ import SwiftUI
         }
     }
 
-    @Published private(set) var things: [Thing] = []
+    let floaterOutings = FloaterOutings()
+    @Published private(set) var things: [Thing] = [] {
+        didSet { floaterOutings.sync(Set(things.lazy.filter(Sea.isFloater).map(\.id))) }
+    }
     @Published private(set) var gone: [Gone] = []
+    @Published private(set) var buoyStacks: [BuoyStack] = []
+    /// One-line descriptions, by id (see Descriptions.swift for why they live beside the sea file).
+    @Published private(set) var descriptions: [UUID: String] = [:]
+    private var pendingDescriptions: [UUID: String] = [:]
+    private var descriptionWriteFailed = false
+    private var lastDescriptionsStamp: FileStamp?
+    /// Optional clock-time and sub-day lead metadata, by id (see Deadlines.swift).
+    @Published private(set) var deadlines: [UUID: DeadlineMeta] = [:]
+    private var lastDeadlinesStamp: FileStamp?
+    /// Per-task dismissed weather clouds (persisted in UserDefaults so sea.json stays untouched for v1.0.0 writers).
+    static let showWeatherCloudsKey = "showWeatherClouds"
+    static let hiddenCloudsKey = "hiddenCloudIDs"
+    @Published var showWeatherClouds: Bool = {
+        UserDefaults.standard.object(forKey: SeaModel.showWeatherCloudsKey) as? Bool ?? true
+    }() {
+        didSet { UserDefaults.standard.set(showWeatherClouds, forKey: Self.showWeatherCloudsKey) }
+    }
+    @Published private(set) var hiddenClouds: Set<UUID> = {
+        let raw = UserDefaults.standard.stringArray(forKey: SeaModel.hiddenCloudsKey) ?? []
+        return Set(raw.compactMap(UUID.init(uuidString:)))
+    }()
+
+    func isCloudHidden(_ id: UUID) -> Bool {
+        !showWeatherClouds || hiddenClouds.contains(id)
+    }
+
+    func setCloudHidden(_ hidden: Bool, for id: UUID) {
+        setCloudsHidden(hidden, for: [id])
+    }
+
+    func setCloudsHidden(_ hidden: Bool, for ids: [UUID]) {
+        guard !ids.isEmpty else { return }
+        var next = hiddenClouds
+        for id in ids {
+            if hidden { next.insert(id) } else { next.remove(id) }
+        }
+        let known = Set(things.map(\.id)).union(gone.map(\.id))
+        if !known.isEmpty { next = next.intersection(known) }
+        guard next != hiddenClouds else { return }
+        hiddenClouds = next
+        UserDefaults.standard.set(next.map(\.uuidString).sorted(), forKey: Self.hiddenCloudsKey)
+    }
     @Published var selectedID: UUID? {
         didSet {
             if oldValue != selectedID { flushPendingWrites() }
             if selectedID != nil && captureOpen { captureOpen = false }
         }
     }
+    struct CaptureState {
+        var text: String; var detail: String; var kind: Kind; var buoyancy: Double
+        var keepUp: Bool; var touched: Bool; var due: Date?; var hasTime: Bool
+        var earlyDays: Int?; var leadMinutes: Int?
+        var dateText: String; var dateBad: Bool; var inlineDue: Capture.InlineDue?
+        var draftID: UUID; var draftStamp: Date
+    }
+    var captureState: CaptureState?
+    var hasCaptureInput: Bool {
+        guard captureOpen, let state = captureState else { return false }
+        return [state.text, state.detail, state.dateText].contains {
+            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+    @Published var captureOwner: SeaScene.Mode = .popup
     @Published var captureOpen = false {
         didSet {
             if !captureOpen {
                 draft = nil
+                draftMeta = nil
+                captureState = nil
                 if captureCalendarOpen { captureCalendarOpen = false }
             }
         }
@@ -62,6 +130,7 @@ import SwiftUI
     /// The thing being typed in the hatch. Not @Published: only the sea reads it (every frame), and publishing
     /// it re-rendered the whole popup on every keystroke.
     var draft: Thing?
+    var draftMeta: DeadlineMeta?
     /// Full-window Sonar Find filter (highlights matching buoys & creatures in the sea without mutating anything).
     @Published var sonarQuery: String = ""
     /// Monotonic counter incremented on manual Sonar Ping button taps (read by SeaScene).
@@ -91,8 +160,12 @@ import SwiftUI
     private var watcher: DispatchSourceFileSystemObject?
     private var reloadSoon: DispatchWorkItem?
     private var writeSoon: DispatchWorkItem?
+    private var descriptionWriteSoon: DispatchWorkItem?
     private var pendingPatches: [UUID: PendingPatch] = [:]
+    private var faderEditID: UUID?
+    private var faderCue: SoundEffects.Cue?
     private var lastFileStamp: FileStamp?
+    private var lastStacksStamp: FileStamp?
     private var hasLoadedOnce = false
 
     init(store: Store) {
@@ -112,7 +185,12 @@ import SwiftUI
             return
         }
         let stamp = FileStamp.of(store.url)
-        if hasLoadedOnce && stamp != nil && stamp == lastFileStamp { return }
+        if hasLoadedOnce && stamp != nil && stamp == lastFileStamp {
+            if FileStamp.of(store.buoyStacksURL) != lastStacksStamp { refreshBuoyStacks() }
+            if FileStamp.of(store.descriptionsURL) != lastDescriptionsStamp { refreshDescriptions() }
+            if FileStamp.of(store.deadlinesURL) != lastDeadlinesStamp { refreshDeadlines(notifyOnChange: true) }
+            return
+        }
         do {
             let file = try store.loadFile()
             lastFileStamp = stamp
@@ -127,17 +205,33 @@ import SwiftUI
             let changed = file.things != things || file.gone != gone
             if file.things != things { things = file.things }
             if file.gone != gone { gone = file.gone }
-            problem = nil; readOnly = false
-            if firstLoad || changed { onSeaChanged() }
+            if !descriptionWriteFailed { problem = nil }; readOnly = false
+            refreshBuoyStacks()
+            refreshDescriptions()
+            let deadlinesChanged = refreshDeadlines(notifyOnChange: false)
+            if firstLoad || changed || deadlinesChanged { onSeaChanged() }
         } catch { problem = "Couldn't read \(store.url.path). Fix or move it; Submarine won't write over it."; readOnly = true }
     }
 
-    func markArrivalShown(_ id: UUID) {
-        guard var arrival = arrivals[id], !arrival.shown else { return }
-        arrival.shown = true
+    func markArrivalShown(_ id: UUID, generation: UUID, scene: SeaScene.Mode) {
+        guard var arrival = arrivals[id], arrival.generation == generation else { return }
+        guard arrival.consumed.insert(scene.hatchIndex).inserted else { return }
         arrivals[id] = arrival
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            if self?.arrivals[id]?.shown == true { self?.arrivals.removeValue(forKey: id) }
+            self?.retireArrival(id, generation: generation)
+        }
+    }
+
+    private func retireArrival(_ id: UUID, generation: UUID) {
+        guard let arrival = arrivals[id], arrival.generation == generation else { return }
+        if let source = arrival.captureSource,
+           !arrival.consumed.contains(source.hatchIndex),
+           (source == .popup ? popupVisible : windowVisible) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.retireArrival(id, generation: generation)
+            }
+        } else {
+            arrivals.removeValue(forKey: id)
         }
     }
 
@@ -153,7 +247,6 @@ import SwiftUI
                 self.reloadSoon?.cancel()
                 let work = DispatchWorkItem { [weak self] in
                     guard let self else { return }
-                    if let stamp = FileStamp.of(self.store.url), stamp == self.lastFileStamp { return }
                     self.reload()
                 }
                 self.reloadSoon = work
@@ -166,46 +259,137 @@ import SwiftUI
     }
 
     /// Every change is a locked read-change-write of the shared file, so nothing an agent just wrote is lost.
-    private func apply(_ body: (inout SeaFile) -> Void, notify: Bool = true) {
-        guard !readOnly else { return }
+    @discardableResult private func apply(beforeWrite: () throws -> Void = {}, _ body: (inout SeaFile) -> Void, notify: Bool = true) -> Bool {
+        guard !readOnly else { return false }
         writeSoon?.cancel()
         writeSoon = nil
         let patches = pendingPatches
         pendingPatches.removeAll()
         do {
             let known = Set(things.map(\.id))
-            let out = try store.transactStamped { file in
+            var committedCue: SoundEffects.Cue?
+            let out = try store.transactStamped(beforeWrite: beforeWrite) { file in
                 for (id, patch) in patches {
-                    file.update(id) { patch.apply(to: &$0) }
+                    file.update(id) { thing in
+                        let meta = deadlines[id]
+                        let before = Sea.isUp(thing, meta: meta)
+                        patch.apply(to: &thing)
+                        let after = Sea.isUp(thing, meta: meta)
+                        if id == faderEditID && before != after { committedCue = after ? .lift : .sink }
+                    }
                 }
                 body(&file)
             }
+            if let committedCue { faderCue = committedCue }
             lastFileStamp = out.stamp
             if hasLoadedOnce {
                 for t in out.file.things where !known.contains(t.id) && arrivals[t.id] == nil {
                     arrivals[t.id] = Arrival(external: true)
                 }
             }
-            things = out.file.things; gone = out.file.gone; problem = nil
+            things = out.file.things; gone = out.file.gone
+            if !descriptionWriteFailed { problem = nil }
+            refreshBuoyStacks()
             if notify { onSeaChanged() }
+            return true
         } catch {
             if !patches.isEmpty { pendingPatches = patches }
             problem = "Couldn't save to \(store.url.path)"
+            return false
         }
     }
 
-    func flushPendingWrites() {
+    @discardableResult func flushPendingWrites() -> Bool {
         writeSoon?.cancel()
         writeSoon = nil
-        guard !pendingPatches.isEmpty else { return }
-        apply { _ in }
+        descriptionWriteSoon?.cancel()
+        descriptionWriteSoon = nil
+        flushDescriptions()
+        if !pendingPatches.isEmpty { apply { _ in } }
+        if descriptionWriteFailed { problem = "Couldn't save the description. Check \(store.descriptionsURL.path)." }
+        return pendingDescriptions.isEmpty && pendingPatches.isEmpty
     }
 
-    func openCapture() { selectedID = nil; captureOpen = true }
+    func description(_ id: UUID) -> String { descriptions[id] ?? "" }
+
+    /// Shown at once; written to disk after typing pauses, like title and details edits.
+    func setDescriptionDebounced(_ id: UUID, _ text: String) {
+        let clean = Store.cleanDescription(text)
+        guard description(id) != clean else { return }
+        descriptions[id] = clean.isEmpty ? nil : clean
+        pendingDescriptions[id] = clean
+        descriptionWriteSoon?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.flushDescriptions() }
+        descriptionWriteSoon = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+    }
+
+    private func flushDescriptions() {
+        descriptionWriteSoon?.cancel()
+        descriptionWriteSoon = nil
+        guard !pendingDescriptions.isEmpty, !readOnly else { return }
+        let pending = pendingDescriptions
+        pendingDescriptions.removeAll()
+        do {
+            try store.setDescriptions(pending)
+            if descriptionWriteFailed { problem = nil }
+            descriptionWriteFailed = false
+            refreshDescriptions()
+        } catch {
+            descriptionWriteFailed = true
+            pendingDescriptions.merge(pending) { _, new in new }
+            problem = "Couldn't save the description. Check \(store.descriptionsURL.path)."
+        }
+    }
+
+    private func refreshDescriptions() {
+        let stamp = FileStamp.of(store.descriptionsURL)
+        defer { lastDescriptionsStamp = stamp }
+        do {
+            var loaded = try store.readDescriptions()
+            // What's still being typed wins over what's on disk.
+            for (id, text) in pendingDescriptions { loaded[id] = text.isEmpty ? nil : text }
+            if loaded != descriptions { descriptions = loaded }
+        } catch {
+            problem = "Couldn't read descriptions. Check \(store.descriptionsURL.path)."
+        }
+    }
+
+    func deadlineMeta(for id: UUID) -> DeadlineMeta? {
+        if id == draft?.id { return draftMeta }
+        return deadlines[id]
+    }
+
+    func deadlineMeta(for thing: Thing) -> DeadlineMeta? {
+        deadlineMeta(for: thing.id)?.reconciled(with: thing)
+    }
+
+    @discardableResult private func refreshDeadlines(notifyOnChange: Bool = false) -> Bool {
+        let stamp = FileStamp.of(store.deadlinesURL)
+        defer { lastDeadlinesStamp = stamp }
+        do {
+            let loaded = try store.readDeadlines()
+            guard loaded != deadlines else { return false }
+            deadlines = loaded
+            if notifyOnChange { onSeaChanged() }
+            return true
+        } catch {
+            problem = "Couldn't read deadlines. Check \(store.deadlinesURL.path)."
+            return false
+        }
+    }
+
+    func isCapturing(in mode: SeaScene.Mode) -> Bool { captureOpen && captureOwner == mode }
+
+    func openCapture(_ mode: SeaScene.Mode = .popup) { selectedID = nil; captureOwner = mode; captureOpen = true }
+
+    func closeCapture(in mode: SeaScene.Mode) {
+        if isCapturing(in: mode) { captureOpen = false }
+    }
 
     // SwiftUI, the popup panel, and the SpriteKit view can each receive Escape.
-    @discardableResult func escapeCapture() -> Bool {
-        guard captureOpen else { return false }
+    @discardableResult func escapeCapture(in mode: SeaScene.Mode) -> Bool {
+        guard isCapturing(in: mode) else { return false }
         if captureCalendarOpen {
             withAnimation(.spring(response: 0.24)) { captureCalendarOpen = false }
         } else {
@@ -224,7 +408,8 @@ import SwiftUI
         captureOpen = false
         previewDaysOffset = 0; previewScrubbing = false
         let q = sonarQuery.trimmingCharacters(in: .whitespaces)
-        if !q.isEmpty && !thing.title.localizedCaseInsensitiveContains(q) && !thing.notes.localizedCaseInsensitiveContains(q) { sonarQuery = "" }
+        if !q.isEmpty && !thing.title.localizedCaseInsensitiveContains(q) && !thing.notes.localizedCaseInsensitiveContains(q)
+            && !description(id).localizedCaseInsensitiveContains(q) { sonarQuery = "" }
         windowTab = .sea
         selectedID = id
         revealID = id
@@ -233,16 +418,121 @@ import SwiftUI
     /// Development aid only (see -HoldCapture): text the hatch starts with.
     var heldCaptureText: String?
 
-    func add(_ thing: Thing) {
-        arrivals[thing.id] = Arrival(external: false)
-        apply { $0.add(thing) }
+    /// Saves the thing, its description, and optional deadline metadata under one lock: a failure leaves nothing saved,
+    /// so the hatch can keep the draft and a retry can't create a duplicate.
+    @discardableResult func add(_ thing: Thing, description: String = "", deadlineMeta: DeadlineMeta? = nil, fromHatch source: SeaScene.Mode? = nil) -> Bool {
+        let clean = Store.cleanDescription(description)
+        let activeMeta = deadlineMeta?.matches(thing) == true ? deadlineMeta : nil
+        arrivals[thing.id] = Arrival(external: false, captureSource: source)
+        let beforeWrite: () throws -> Void = { [store] in
+            if !clean.isEmpty { try store.descriptionWrite(clean, for: thing.id)() }
+            if let activeMeta { try store.deadlineWrite(activeMeta, for: thing.id)() }
+        }
+        let saved = apply(beforeWrite: beforeWrite, { $0.add(thing) }, notify: false)
+        guard saved else {
+            arrivals.removeValue(forKey: thing.id)
+            return false
+        }
+        if !clean.isEmpty {
+            descriptions[thing.id] = clean
+            lastDescriptionsStamp = FileStamp.of(store.descriptionsURL)
+        }
+        if let activeMeta {
+            deadlines[thing.id] = activeMeta
+            lastDeadlinesStamp = FileStamp.of(store.deadlinesURL)
+        }
+        onSeaChanged()
+        return true
     }
 
-    func update(_ id: UUID, _ change: (inout Thing) -> Void) {
-        guard let current = things.first(where: { $0.id == id }) else { return }
+    @discardableResult func update(_ id: UUID, _ change: (inout Thing) -> Void) -> Bool {
+        guard let current = things.first(where: { $0.id == id }) else { return false }
         var copy = current; change(&copy)
-        guard copy != current else { return }
-        apply { $0.update(id, change) }
+        guard copy != current else { return false }
+        var changed = false
+        let saved = apply { file in
+            file.update(id) { thing in
+                let previous = thing
+                change(&thing)
+                changed = thing != previous
+            }
+        }
+        return saved && changed
+    }
+
+    /// Updates a thing and its optional `DeadlineMeta` together under the sea lock.
+    @discardableResult func updateWithDeadline(_ id: UUID, _ change: (inout Thing, inout DeadlineMeta?) -> Void) -> Bool {
+        guard let current = things.first(where: { $0.id == id }) else { return false }
+        let currentMeta = deadlineMeta(for: current)
+        var copy = current
+        var copyMeta = currentMeta
+        change(&copy, &copyMeta)
+        guard copy != current || copyMeta?.reconciled(with: copy) != currentMeta else { return false }
+        // The change itself is worked out under the lock, from the thing and its sidecar entry as they stand then:
+        // the command line or an agent may have moved the deadline since this window last read them.
+        var normalizedMeta: DeadlineMeta?
+        var metaChanged = false
+        var changed = false
+        let saved = apply(beforeWrite: { [store] in
+            if metaChanged { try store.deadlineWrite(normalizedMeta, for: id)() }
+        }, { file in
+            let onDisk: DeadlineMeta?
+            if let all = try? store.loadDeadlinesLocked() { onDisk = all[id] } else { onDisk = deadlines[id] }
+            file.update(id) { thing in
+                let previous = thing
+                var meta = onDisk?.reconciled(with: thing)
+                change(&thing, &meta)
+                normalizedMeta = meta?.reconciled(with: thing)
+                metaChanged = normalizedMeta != onDisk
+                changed = thing != previous || metaChanged
+            }
+        }, notify: false)
+        guard saved else { return false }
+        if metaChanged {
+            deadlines[id] = normalizedMeta
+            lastDeadlinesStamp = FileStamp.of(store.deadlinesURL)
+        }
+        if changed { onSeaChanged() }
+        return changed
+    }
+
+    func setSurfaced(_ up: Bool, for id: UUID) {
+        moveWithSurfaceCueWithDeadline(id) { thing, meta in
+            if up {
+                Sea.surface(&thing)
+            } else if Sea.canSink(thing, meta: meta) {
+                Sea.letSink(&thing, meta: &meta)
+            }
+        }
+    }
+
+    /// Compare the two states inside the locked update, where another writer's changes are visible.
+    func moveWithSurfaceCue(_ id: UUID, playCue: Bool = true, change: (inout Thing) -> Void) {
+        moveWithSurfaceCueWithDeadline(id, playCue: playCue) { thing, _ in change(&thing) }
+    }
+
+    func moveWithSurfaceCueWithDeadline(_ id: UUID, playCue: Bool = true, change: (inout Thing, inout DeadlineMeta?) -> Void) {
+        let now = Date()
+        var cue: SoundEffects.Cue?
+        let saved = updateWithDeadline(id) { thing, meta in
+            let wasUp = Sea.isUp(thing, meta: meta, now: now)
+            change(&thing, &meta)
+            let up = Sea.isUp(thing, meta: meta, now: now)
+            cue = up == wasUp ? nil : (up ? .lift : .sink)
+        }
+        if saved, playCue, let cue { SoundEffects.shared.play(cue) }
+    }
+
+    func finishBuoyancyEdit(_ id: UUID, wasUp: Bool) {
+        let saved = flushPendingWrites()
+        if saved, faderEditID == id, let cue = faderCue { SoundEffects.shared.play(cue) }
+        faderEditID = nil
+        faderCue = nil
+    }
+
+    func updateFader(_ id: UUID, _ change: (inout Thing) -> Void) {
+        if faderEditID != id { faderEditID = id; faderCue = nil }
+        updateDebounced(id, change)
     }
 
     /// Update in-memory state immediately for typing/fader dragging, debouncing the disk write.
@@ -259,12 +549,75 @@ import SwiftUI
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
     }
 
+    private func refreshBuoyStacks() {
+        let stamp = FileStamp.of(store.buoyStacksURL)
+        defer { lastStacksStamp = stamp }
+        do {
+            let stacks = try store.readBuoyStacks()
+            if buoyStacks != stacks { buoyStacks = stacks }
+        } catch {
+            buoyStacks = []
+            problem = "Couldn't read buoy stacks. Check \(store.buoyStacksURL.path)."
+        }
+    }
+
+    func stackDrag(_ stack: BuoyStack) -> BuoyStackDrag? {
+        guard let top = things.first(where: { $0.id == stack.top }),
+              let bottom = things.first(where: { $0.id == stack.bottom }),
+              stack.surfaced(top, bottom, topMeta: deadlineMeta(for: top), bottomMeta: deadlineMeta(for: bottom), now: .now) else { return nil }
+        return BuoyStackDrag(stack: stack, top: top, bottom: bottom)
+    }
+
+    @discardableResult
+    private func changeStack(_ body: () throws -> Void) -> Bool {
+        flushPendingWrites()
+        guard !readOnly else { return false }
+        do {
+            try body()
+            reload()
+            return true
+        } catch BuoyStackError.changed {
+            reload()
+            problem = "The buoys changed before the drop. Try again."
+        } catch {
+            problem = "Couldn't save the buoy stack."
+        }
+        return false
+    }
+
+    func linkBuoys(top: Thing, bottom: Thing) -> Bool {
+        changeStack { try store.linkBuoys(top: top, bottom: bottom) }
+    }
+
+    func peelBuoy(_ drag: BuoyStackDrag) -> Bool {
+        changeStack { try store.peelBuoy(drag) }
+    }
+
+    func settleBuoyStack(_ drag: BuoyStackDrag) -> Bool {
+        var receipt: BuoyStackSettlement?
+        guard changeStack({ receipt = try store.settleBuoyStack(drag) }), let receipt else { return false }
+        if let selectedID, drag.stack.members.contains(selectedID) { self.selectedID = nil }
+        showUndo(LastGone(thing: drag.bottom, how: .settled, stack: receipt, rider: drag.top))
+        if popupVisible || windowVisible { SoundEffects.shared.play(.settle) }
+        NotificationCenter.default.post(name: Tips.didSettle, object: nil)
+        return true
+    }
+
     func remove(_ id: UUID, how: Gone.How) {
-        guard let thing = things.first(where: { $0.id == id }) else { return }
-        lastGone = LastGone(thing: thing, how: how)
+        guard things.contains(where: { $0.id == id }) else { return }
+        var removed: Thing?
+        guard apply({ removed = $0.remove(id, how: how) }), let thing = removed else { return }
         if selectedID == id { selectedID = nil }
-        apply { $0.remove(id, how: how) }
+        // A delayed removal can finish after the popup has closed.
+        if popupVisible || windowVisible {
+            SoundEffects.shared.play(how == .settled ? .settle : .drift)
+        }
         if how == .settled { NotificationCenter.default.post(name: Tips.didSettle, object: nil) }
+        showUndo(LastGone(thing: thing, how: how))
+    }
+
+    private func showUndo(_ action: LastGone) {
+        lastGone = action
         clearGone?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.lastGone = nil }
         clearGone = work
@@ -273,14 +626,42 @@ import SwiftUI
 
     func undo() {
         guard let last = lastGone else { return }
-        lastGone = nil
-        restore(last.thing.id)
+        if let stack = last.stack {
+            let saved = changeStack {
+                try store.undoBuoyStack(stack)
+                for id in stack.stack.members { arrivals[id] = Arrival(external: false) }
+            }
+            if saved {
+                lastGone = nil
+                clearGone?.cancel()
+                clearGone = nil
+                SoundEffects.shared.play(.restore)
+            }
+        } else {
+            restore(last.thing.id)
+        }
     }
 
     /// From Recently settled: it comes back on the surface, released by the submarine.
     func restore(_ id: UUID) {
-        arrivals[id] = Arrival(external: false)
-        apply { $0.restore(id) }
+        // Reconcile a removed partner before a single restore can make the pair live again.
+        refreshBuoyStacks()
+        let previousArrival = arrivals[id]
+        var restored = false
+        let saved = apply { file in
+            restored = file.restore(id) != nil
+            if restored { arrivals[id] = Arrival(external: false) }
+        }
+        guard saved && restored else {
+            if restored { arrivals[id] = previousArrival }
+            return
+        }
+        if lastGone?.thing.id == id {
+            lastGone = nil
+            clearGone?.cancel()
+            clearGone = nil
+        }
+        SoundEffects.shared.play(.restore)
     }
 
     func deleteForever(_ id: UUID) { apply { $0.deleteForever(id) } }
@@ -333,11 +714,16 @@ struct SeaSpriteView: NSViewRepresentable {
         view.allowsTransparency = false
         view.isPaused = paused
         view.isHidden = hidden
-        let size = mode == .popup ? CGSize(width: 360, height: 420) : CGSize(width: 600, height: 560)
+        let size = mode == .popup ? SeaScene.popupSize : CGSize(width: 600, height: 560)
         view.presentScene(SeaScene(mode: mode, model: model, size: size))
         return view
     }
+    static func dismantleNSView(_ view: SeaView, coordinator: ()) {
+        (view.scene as? SeaScene)?.setOutingVisibility(false)
+    }
+
     func updateNSView(_ view: SeaView, context: Context) {
+        if paused || hidden { (view.scene as? SeaScene)?.setOutingVisibility(false) }
         if view.isPaused != paused { view.isPaused = paused }
         if view.isHidden != hidden { view.isHidden = hidden }
     }
@@ -445,40 +831,34 @@ struct KindMark: View {
     }
 }
 
-/// Task | Idea as a warm two-position switch. Outer radius 8 = inner 6 + padding 2,
-/// matching CapturePanel's corner controls (8 + padding 8 = 16).
-struct KindRocker: View {
+/// Task | Creature as one joined switch inside the capture rail: both words always showing, the chosen one filled
+/// in its own colour, the fill sliding between them.
+struct RailKindSwitch: View {
     @Binding var kind: Kind
-    var explain = false
+    @Namespace private var fill
     var body: some View {
         HStack(spacing: 0) {
             ForEach(Kind.allCases) { k in
                 let active = kind == k
-                Button { withAnimation(.spring(response: 0.25, dampingFraction: 0.7)) { kind = k } } label: {
+                Button { withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) { kind = k } } label: {
                     HStack(spacing: 4) {
                         KindMark(kind: k, color: active ? Ink.buttonText : Ink.dim)
-                        Text(k.label).font(Ink.rounded(11, .semibold)).lineLimit(1).fixedSize()
+                        Text(k.label).font(Ink.rounded(11.5, .semibold)).lineLimit(1).fixedSize()
                     }
-                    .padding(.horizontal, 7).frame(height: 22)
-                    .foregroundStyle(active ? Ink.buttonText : Ink.dim)
-                    .background(active ? AnyShapeStyle(k == .task ? Ink.brass : Ink.bloom) : AnyShapeStyle(Color.clear), in: RoundedRectangle(cornerRadius: 6))
-                }.buttonStyle(.plain)
+                    .foregroundStyle(active ? Ink.buttonText : Ink.ivory.opacity(0.62))
+                    .padding(.horizontal, 8).frame(height: 24)
+                    .background {
+                        if active {
+                            RoundedRectangle(cornerRadius: 6).fill(k == .task ? Ink.brass : Ink.bloom)
+                                .matchedGeometryEffect(id: "kind", in: fill)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
         }
-        .padding(2).background(Ink.card, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Ink.hairline))
-        .modifier(KindRockerHelp(explain: explain))
-    }
-}
-
-private struct KindRockerHelp: ViewModifier {
-    let explain: Bool
-    func body(content: Content) -> some View {
-        if explain {
-            content.hint("Tasks are things to do. Creatures are ideas.")
-        } else {
-            content.help("Tab switches")
-        }
+        .help("Tasks are things to do. Creatures are ideas.")
     }
 }
 
@@ -488,56 +868,105 @@ private struct KindRockerHelp: ViewModifier {
 /// `HintLayer`), so nothing later in a stack can cover it and no scroll view can clip it.
 struct HintModifier: ViewModifier {
     let text: String
+    /// An optional coloured heading above the text (the Buoyancy bar names the band it's over).
+    var title: String? = nil
+    var titleColor: Color? = nil
+    var suppressed: Bool = false
+    var aboveClearance: CGFloat = 6
     @State private var hovering = false
     @State private var shown = false
-    @State private var generation = 0
+    @State private var isSuppressed = false
+    @State private var showWork: DispatchWorkItem?
+    @State private var exitWork: DispatchWorkItem?
     func body(content: Content) -> some View {
         content
             .onHover { inside in
                 hovering = inside
-                generation += 1
                 if inside {
-                    let mine = generation   // a quick leave and return cancels the earlier wait
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                        if hovering && generation == mine { withAnimation(.easeOut(duration: 0.14)) { shown = true } }
+                    exitWork?.cancel()
+                    exitWork = nil
+                    guard !isSuppressed, !shown else { return }
+                    showWork?.cancel()
+                    let work = DispatchWorkItem {
+                        guard hovering, !isSuppressed else { return }
+                        withAnimation(.easeOut(duration: 0.14)) { shown = true }
                     }
-                } else if shown {
-                    withAnimation(.easeIn(duration: 0.1)) { shown = false }
+                    showWork = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+                } else {
+                    showWork?.cancel()
+                    showWork = nil
+                    guard shown else { return }
+                    exitWork?.cancel()
+                    let work = DispatchWorkItem {
+                        guard !hovering else { return }
+                        withAnimation(.easeIn(duration: 0.1)) { shown = false }
+                    }
+                    exitWork = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
                 }
             }
-            .simultaneousGesture(TapGesture().onEnded { if shown { shown = false } })   // clicking answers the question
-            .onDisappear { hovering = false; shown = false }
-            .anchorPreference(key: HintKey.self, value: .bounds) { shown ? [HintKey.Item(text: text, bounds: $0)] : [] }
-            .accessibilityHint(text)
+            .onAppear { isSuppressed = suppressed }
+            .onChange(of: suppressed) { _, nowSuppressed in
+                isSuppressed = nowSuppressed
+                if nowSuppressed {
+                    showWork?.cancel(); showWork = nil
+                    exitWork?.cancel(); exitWork = nil
+                    if shown { withAnimation(.easeIn(duration: 0.08)) { shown = false } }
+                }
+            }
+            .simultaneousGesture(TapGesture().onEnded {
+                showWork?.cancel(); showWork = nil
+                exitWork?.cancel(); exitWork = nil
+                if shown { shown = false }
+            })
+            .onDisappear {
+                showWork?.cancel(); showWork = nil
+                exitWork?.cancel(); exitWork = nil
+                hovering = false
+                shown = false
+            }
+            .anchorPreference(key: HintKey.self, value: .bounds) {
+                shown && !suppressed ? [HintKey.Item(text: text, title: title, titleColor: titleColor, bounds: $0, aboveClearance: aboveClearance)] : []
+            }
+            .accessibilityHint(title.map { "\($0). \(text)" } ?? text)
     }
 }
 
 struct HintKey: PreferenceKey {
-    struct Item { let text: String; let bounds: Anchor<CGRect> }
+    struct Item { let text: String; var title: String? = nil; var titleColor: Color? = nil; let bounds: Anchor<CGRect>; let aboveClearance: CGFloat }
     static let defaultValue: [Item] = []
     static func reduce(value: inout [Item], nextValue: () -> [Item]) { value += nextValue() }
 }
 
 /// Draws the hovered hint, if any, just below its view (or above it near the bottom), kept inside the window.
 struct HintLayer: ViewModifier {
-    private let width: CGFloat = 190
+    private let width: CGFloat = 220
     func body(content: Content) -> some View {
         content.overlayPreferenceValue(HintKey.self) { items in
             GeometryReader { box in
                 if let item = items.last {
                     let r = box[item.bounds]
-                    let bubbleW = width + 20
-                    let x = min(max(8, r.minX), box.size.width - bubbleW - 8)
-                    let below = r.maxY + 70 < box.size.height
-                    Text(item.text)
-                        .font(Ink.rounded(11, .medium)).foregroundStyle(Ink.ivory)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(width: width, alignment: .leading)
+                    let bubbleW = min(width + 20, max(120, box.size.width - 24))
+                    let innerW = max(100, bubbleW - 20)
+                    let x = min(max(12, r.minX), max(12, box.size.width - bubbleW - 12))
+                    let below = r.maxY + 76 < box.size.height
+                    VStack(alignment: .leading, spacing: 2) {
+                        if let title = item.title {
+                            Text(title)
+                                .font(Ink.rounded(11, .semibold)).foregroundStyle(item.titleColor ?? Ink.ivory)
+                                .lineLimit(1)
+                        }
+                        Text(item.text)
+                            .font(Ink.rounded(11, .medium)).foregroundStyle(Ink.ivory)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                        .frame(width: innerW, alignment: .leading)
                         .padding(.horizontal, 10).padding(.vertical, 8)
                         .background(Ink.glass, in: RoundedRectangle(cornerRadius: 9))
                         .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Ink.brass.opacity(0.28), lineWidth: 0.8))
                         .shadow(color: .black.opacity(0.4), radius: 10, y: 4)
-                        .frame(width: bubbleW, height: below ? nil : max(0, r.minY - 6), alignment: .bottomLeading)
+                        .frame(width: bubbleW, height: below ? nil : max(0, r.minY - item.aboveClearance), alignment: .bottomLeading)
                         .offset(x: x, y: below ? r.maxY + 6 : 0)
                         .transition(.opacity)
                         .allowsHitTesting(false)
@@ -548,7 +977,9 @@ struct HintLayer: ViewModifier {
 }
 
 extension View {
-    func hint(_ text: String) -> some View { modifier(HintModifier(text: text)) }
+    func hint(_ text: String, title: String? = nil, titleColor: Color? = nil, suppressed: Bool = false, aboveClearance: CGFloat = 6) -> some View {
+        modifier(HintModifier(text: text, title: title, titleColor: titleColor, suppressed: suppressed, aboveClearance: aboveClearance))
+    }
 }
 
 /// Buoyancy: one continuous control, the sea laid on its side. The left quarter is the Still Deep (no return date), then up to the right
@@ -557,17 +988,38 @@ extension View {
 struct BuoyancyFader: View {
     @Binding var buoyancy: Double
     @Binding var surfaced: Bool
-    var width: CGFloat = 132
+    /// nil fills the space it's given.
+    var width: CGFloat? = 132
     var allowSink: Bool = true
     var hasDeadline: Bool = false
+    /// Optional deadline metadata so live hover/drag readouts mirror timed/date-only auto lead accurately.
+    var deadline: Date? = nil
+    var hasTime: Bool = false
+    var created: Date = .now
+    /// True when the user chose an explicit surfacing lead time instead of Auto.
+    var manualLead: Bool = false
     /// Ideas get one more step just above the Still Deep: the Floater band.
     var showFloater: Bool = false
+    /// Vertical clearance for a hint drawn above the fader; it has to clear the short label riding above the track.
+    var hintAboveClearance: CGFloat = 18
+    var onInspect: ((String?, Color?) -> Void)? = nil
+    var onPlacementEnded: ((Bool) -> Void)? = nil
     private let waterShare: CGFloat = 0.80
     @State private var dragBand: Int? = nil
+    @State private var isDragging = false
+    @State private var hoverX: CGFloat? = nil
+    /// Where the pointer is while dragging (it can run past the thumb's clamp); the short label follows it.
+    @State private var dragX: CGFloat? = nil
+    /// Where the pointer last was on the track (and the track's length then). The band is worked out from it on every
+    /// render, so it follows a deadline typed while the pointer rests; it's kept after the pointer leaves, so the hint
+    /// holds its words through its short exit fade instead of flicking back to the general copy.
+    @State private var lastPointer: (x: CGFloat, water: CGFloat)? = nil
+    private var currentBand: Band? { lastPointer.map { band(atX: $0.x, water: $0.water) } }
     /// For a creature with no date, the deep end of the track is two real sections you can aim at: the Still Deep,
     /// then the Floaters, each given its own share of the track. Everything else maps buoyancy straight along it.
     private var sections: Bool { showFloater && !hasDeadline }
     private static let stillEnd = 0.15, floaterEnd = 0.32
+    static let stillTextTint = Color(red: 0.64, green: 0.78, blue: 0.96)
     private func track(_ b: Double) -> Double {
         guard sections else { return b }
         let f = Sea.floaterBuoyancy, t = Sea.thermoclineBuoyancy
@@ -582,8 +1034,67 @@ struct BuoyancyFader: View {
         if p <= Self.floaterEnd { return f + 0.0001 + (p - Self.stillEnd) / (Self.floaterEnd - Self.stillEnd) * (t - f - 0.0001) }
         return t + (p - Self.floaterEnd) / (1 - Self.floaterEnd) * (1 - t)
     }
+    /// What a spot on the track means. `short` rides above the track with the pointer, `name` and `detail`
+    /// fill the hint below, and `readout` is the one-line form a parent can show beside the "Buoyancy" heading.
+    struct Band: Equatable {
+        let short: String
+        let name: String
+        let detail: String
+        let color: Color
+        var compact: String? = nil
+        var readout: String { compact ?? name }
+    }
+    private func band(atX x: CGFloat, water: CGFloat) -> Band {
+        if !allowSink { return Band(short: "Now", name: "Surface", detail: "Due now, so it stays up.", color: Ink.brass, compact: "Surface · due now") }
+        if x > water + 3 { return Band(short: "Now", name: "Surface", detail: "Stays up on the water right now.", color: Ink.brass, compact: "Surface · now") }
+        let p = Double(min(1, max(0, (x - 4) / max(1, water - 8))))
+        let b = buoyancy(atTrack: p)
+        if hasDeadline {
+            if manualLead {
+                return Band(short: "Manual", name: "Manual lead", detail: "Surfaces at the time you set.", color: Ink.dim)
+            }
+            if hasTime, let due = deadline {
+                var sample = Thing(title: "")
+                sample.due = due
+                sample.buoyancy = b
+                sample.created = created
+                let meta = DeadlineMeta(due: due, hasTime: true, leadMinutes: nil)
+                let mins = Sea.autoLeadMinutes(sample, meta: meta)
+                if mins == 0 { return Band(short: "Due", name: "At deadline", detail: "Surfaces right at its deadline.", color: Ink.teal) }
+                let lead = Say.gauge(Double(mins) / 1440)
+                return Band(short: lead, name: "Early lead", detail: "Surfaces \(Say.lead(mins, hasTime: true)) before its deadline.", color: Ink.teal,
+                            compact: "Surfaces \(Say.lead(mins, hasTime: true)) early")
+            }
+            let d = Int((14 * pow(b, 1.8)).rounded())
+            if d == 0 { return Band(short: "Due", name: "On the day", detail: "Surfaces the morning it's due.", color: Ink.teal) }
+            return Band(short: "\(d)d", name: "Early lead", detail: d == 1 ? "Surfaces the day before it's due." : "Surfaces \(d) days before it's due.", color: Ink.teal,
+                    compact: "Surfaces \(d)d early")
+        }
+        if b <= Sea.thermoclineBuoyancy {
+            if showFloater && b > Sea.floaterBuoyancy {
+                return Band(short: "Float", name: "Floater", detail: "A curious drifter, wanders up for a look.", color: Ink.bloom)
+            }
+            return Band(short: "Still", name: "Still Deep", detail: "The deep abyss, stays still till you fetch it.", color: Self.stillTextTint)
+        }
+        let days = min(Sea.thermoclineDays - 0.01, Sea.riseDays(buoyancy: b))
+        return Band(short: Say.gauge(days), name: Sea.zone(days: days).rawValue,
+                    detail: "Rises back to the surface \(Say.span(days)).", color: Ink.teal,
+                    compact: "\(Sea.zone(days: days).rawValue) · \(Say.span(days))")
+    }
+    private var hintCopy: String {
+        if !allowSink { return "Due now, so it stays up." }
+        if hasDeadline {
+            return manualLead
+                ? "Manual surfacing time set. Drag past the line to float now."
+                : "Further right surfaces earlier. Drag past the line to float now."
+        }
+        return showFloater
+            ? "Far left: the Still Deep. Violet: curious floaters. Past the brass tick it comes back, sooner further right."
+            : "Left of the brass tick: the Still Deep. Further right comes back sooner."
+    }
     @State private var dragOnSurface: Bool? = nil
     @State private var dragInStill: Bool? = nil
+    @State private var startedOnSurface: Bool? = nil
 
     var body: some View {
         GeometryReader { geo in
@@ -645,10 +1156,21 @@ struct BuoyancyFader: View {
                     .offset(x: water + 1, y: mid - 7.5)
 
                 // Surface pocket (subtle resting sun icon when submerged; docked beacon thumb sits cleanly here when surfaced)
+                let hoveringSurface = !isDragging && (hoverX.map { $0 > water + 3 } ?? false)
                 Image(systemName: "sun.max.fill").font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(Ink.brass.opacity(surfaced ? 0.24 : 0.48))
+                    .foregroundStyle(Ink.brass.opacity(surfaced ? 0.24 : (hoveringSurface ? 0.85 : 0.48)))
                     .frame(width: w - water - 3, height: geo.size.height)
                     .offset(x: water + 3)
+
+                // Subtle inspection tick along the water track while hovering
+                if !isDragging, let hx = hoverX, hx <= water + 3, allowSink {
+                    let clampedX = min(max(4, hx), water - 4)
+                    RoundedRectangle(cornerRadius: 0.5)
+                        .fill(Ink.ivory.opacity(0.52))
+                        .frame(width: 1.2, height: 11)
+                        .offset(x: clampedX - 0.6, y: mid - 5.5)
+                        .allowsHitTesting(false)
+                }
 
                 // Tactile float thumb (always visible; docks smoothly onto the surface pocket with warm brass/vermilion rim)
                 ZStack {
@@ -681,12 +1203,54 @@ struct BuoyancyFader: View {
                 }
                 .frame(width: thumb, height: thumb)
                 .offset(x: x - thumb / 2, y: mid - thumb / 2)
+
+                // The pointer's spot in plain words (2d, 3w, Float, Still, Now), riding just above the track with the
+                // hover hairline, or with the thumb while dragging. Plain ivory text: no pill, no colour; the hint below names the band.
+                if let px = (isDragging ? dragX : hoverX), let label = currentBand?.short {
+                    // Same surface threshold as the band itself, so the words and their place never disagree.
+                    let along = isDragging ? x : (allowSink && px <= water + 3 ? min(max(4, px), water - 4) : pocketCenter)
+                    Text(label)
+                        .font(Ink.rounded(10, .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(Ink.ivory)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .frame(width: 0)   // centred on the hairline or thumb; a few points may overhang the track's ends
+                        .offset(x: along, y: -13)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
             }
+            // Every part is placed with offsets, which don't size the stack: without this frame the hit area stopped at
+            // the end of the track, and the thumb docked in the surface pocket couldn't be grabbed.
+            .frame(width: w, height: geo.size.height, alignment: .topLeading)
             .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let loc):
+                    hoverX = loc.x
+                    if !isDragging {
+                        let info = band(atX: loc.x, water: water)
+                        lastPointer = (loc.x, water)
+                        onInspect?(info.readout, info.color)
+                    }
+                case .ended:
+                    hoverX = nil
+                    if !isDragging { onInspect?(nil, nil) }
+                }
+            }
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { v in
+                        isDragging = true
+                        let info = band(atX: v.location.x, water: water)
+                        lastPointer = (v.location.x, water)
+                        dragX = v.location.x
+                        onInspect?(info.readout, info.color)
                         let prevUp = dragOnSurface ?? surfaced
+                        if onPlacementEnded != nil && startedOnSurface == nil {
+                            startedOnSurface = prevUp
+                        }
                         let up = !allowSink || v.location.x > water + 3
                         dragOnSurface = up
                         if up != prevUp {
@@ -716,19 +1280,39 @@ struct BuoyancyFader: View {
                             dragBand = nil
                         }
                     }
-                    .onEnded { _ in dragOnSurface = nil; dragInStill = nil; dragBand = nil }
+                    .onEnded { v in
+                        isDragging = false
+                        dragX = nil
+                        // Hover events pause during a drag: pick up where the pointer was let go, not where it last hovered.
+                        let inside = v.location.x >= 0 && v.location.x <= w && v.location.y >= 0 && v.location.y <= geo.size.height
+                        hoverX = inside ? v.location.x : nil
+                        if let startedOnSurface { onPlacementEnded?(startedOnSurface) }
+                        startedOnSurface = nil
+                        dragOnSurface = nil
+                        dragInStill = nil
+                        dragBand = nil
+                        if let hx = hoverX {
+                            let info = band(atX: hx, water: water)
+                            lastPointer = (hx, water)
+                            onInspect?(info.readout, info.color)
+                        } else {
+                            onInspect?(nil, nil)
+                        }
+                    }
             )
+            .onDisappear {
+                isDragging = false
+                dragX = nil
+                hoverX = nil
+                onInspect?(nil, nil)
+            }
             .animation(.spring(response: 0.22, dampingFraction: 0.74), value: surfaced)
             .animation(.spring(response: 0.22, dampingFraction: 0.74), value: sections)
         }
         .frame(width: width, height: 22)
-        .help(!allowSink
-              ? "Due now, so it stays up."
-              : (hasDeadline
-                 ? "Further right surfaces earlier."
-                 : (showFloater
-                    ? "Far left: the Still Deep. Violet: curious floaters. Past the brass tick it comes back, sooner further right."
-                    : "Left of the brass tick: the Still Deep. Further right comes back sooner.")))
+        .frame(maxWidth: width == nil ? .infinity : nil)
+        .hint(currentBand?.detail ?? hintCopy, title: currentBand?.name, titleColor: currentBand?.color,
+              suppressed: isDragging, aboveClearance: hintAboveClearance)
     }
 }
 
@@ -773,22 +1357,58 @@ struct BevelButtonStyle: ButtonStyle {
     }
 }
 
+/// Quiet secondary action button with a subtle tinted fill & border (used for Discard beside primary Settle).
+struct QuietActionButtonStyle: ButtonStyle {
+    var tint: Color = Ink.coral
+    var height: CGFloat = 30
+    func makeBody(configuration: Configuration) -> some View {
+        QuietActionButtonBody(configuration: configuration, tint: tint, height: height)
+    }
+    private struct QuietActionButtonBody: View {
+        let configuration: Configuration
+        let tint: Color
+        let height: CGFloat
+        @State private var hovering = false
+        var body: some View {
+            let pressed = configuration.isPressed
+            configuration.label
+                .font(Ink.rounded(12, .medium))
+                .foregroundStyle(hovering || pressed ? Color(red: 0.98, green: 0.66, blue: 0.56) : Ink.ivory.opacity(0.76))
+                .padding(.horizontal, 11).frame(height: height)
+                .background(
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(tint.opacity(pressed ? 0.22 : (hovering ? 0.14 : 0.06)))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .strokeBorder(tint.opacity(pressed ? 0.48 : (hovering ? 0.36 : 0.18)), lineWidth: 1)
+                        )
+                )
+                .scaleEffect(pressed ? 0.98 : 1)
+                .offset(y: pressed ? 1 : 0)
+                .animation(.spring(response: 0.18, dampingFraction: 0.8), value: pressed)
+                .animation(.easeOut(duration: 0.14), value: hovering)
+                .onHover { hovering = $0 }
+        }
+    }
+}
+
 // MARK: - The capture panel that rises out of the submarine's hatch
 
 struct CapturePanel: View {
     /// Concentric corners: each corner's outer radius = its corner control's radius + panel padding
     /// (8 + 8 = 16 for the rounded controls; 16 + 8 = 24 around the 32pt circular bathometer gauge).
-    private static let panelPadding: CGFloat = 8
+    private static let panelPadding: CGFloat = 14
+    /// Fits the popup (400pt) with 12pt to spare each side; `HatchAnchored` positions it by this width.
+    static let width: CGFloat = 376
     private static let controlRadius: CGFloat = 8
     private static let outerRadius: CGFloat = controlRadius + panelPadding
-    private static let gaugeDiameter: CGFloat = 32
-    private static let gaugeOuterRadius: CGFloat = gaugeDiameter / 2 + panelPadding
+    private static let gaugeDiameter: CGFloat = 28
     private static let trayPadding: CGFloat = 4
     fileprivate static let chipRadius: CGFloat = controlRadius - trayPadding
     private static var panelShape: UnevenRoundedRectangle {
         UnevenRoundedRectangle(
             topLeadingRadius: outerRadius,
-            bottomLeadingRadius: gaugeOuterRadius,
+            bottomLeadingRadius: outerRadius,
             bottomTrailingRadius: outerRadius,
             topTrailingRadius: outerRadius,
             style: .circular
@@ -796,21 +1416,29 @@ struct CapturePanel: View {
     }
 
     @ObservedObject var model: SeaModel
+    let mode: SeaScene.Mode
     @State private var text = ""
     @State private var kind: Kind = .task
     @State private var buoyancy = 0.6
     @State private var keepUp = true          // a plain task lands on the surface; ideas and dated tasks sink
     @State private var touched = false        // once the person moves the fader, defaults stop changing under them
     @State private var due: Date?
+    @State private var hasTime = false
     @State private var earlyDays: Int?
-    @State private var showWeather = false
+    @State private var leadMinutes: Int?
     @State private var calendarMonth = Date()
     @State private var dateText = ""
     @State private var dateBad = false
-    @FocusState private var focused: Bool
-    @FocusState private var dateFocused: Bool
+    @State private var showQuickPicks = false
+    @State private var showTimePicks = false
+    private enum Field { case title, description, date }
+    @FocusState private var focusedField: Field?
+    private var dateFocused: Bool { focusedField == .date }
+    /// The one-line description, typed on the line under the title.
+    @State private var detail = ""
     /// Parsed once per edit, not on every property read (parsing builds dates).
     @State private var parsed = Capture.parse("")
+    @State private var inlineDue: Capture.InlineDue?
     /// One identity for the draft while it's being typed, so it only counts as changed when something real changes.
     @State private var draftID = UUID()
     @State private var draftStamp = Date()
@@ -819,8 +1447,18 @@ struct CapturePanel: View {
         nonmutating set { model.captureCalendarOpen = newValue }
     }
     private var effectiveKind: Kind { parsed.kind ?? kind }
-    private var effectiveDue: Date? { parsed.due ?? due }
+    private var invalidDate: Bool { dateBad || (inlineDue != nil && parsed.due == nil) }
+    private var effectiveDue: Date? { invalidDate ? nil : (parsed.due ?? due) }
+    private var effectiveHasTime: Bool {
+        guard !invalidDate else { return false }
+        if parsed.due != nil { return parsed.hasTime }
+        return due != nil && hasTime
+    }
     private var effectivePinned: Bool { keepUp || parsed.pinned }
+    private var effectiveMeta: DeadlineMeta? {
+        guard let due = effectiveDue, effectiveHasTime else { return nil }
+        return DeadlineMeta(due: due, hasTime: true, leadMinutes: leadMinutes)
+    }
     private var thing: Thing {
         var t = Thing(title: parsed.title.isEmpty ? "…" : parsed.title)
         t.id = draftID; t.sunkAt = draftStamp; t.created = draftStamp; t.updated = draftStamp
@@ -828,59 +1466,75 @@ struct CapturePanel: View {
         t.due = effectiveDue; t.earlyDays = earlyDays
         return t
     }
-    private var up: Bool { Sea.isUp(thing) }
-    private var canDrop: Bool { !parsed.title.trimmingCharacters(in: .whitespaces).isEmpty }
+    private var up: Bool { Sea.isUp(thing, meta: effectiveMeta) }
+    private var canDrop: Bool { !invalidDate && !parsed.title.trimmingCharacters(in: .whitespaces).isEmpty }
 
     var body: some View {
-        VStack(spacing: 6) {
-            if showWeather { weatherTray.transition(.move(edge: .bottom).combined(with: .opacity)) }
-            HStack(spacing: 7) {
-                KindRocker(kind: Binding(get: { effectiveKind }, set: { setKind($0) }))
-                BuoyancyFader(buoyancy: Binding(get: { buoyancy }, set: { buoyancy = $0; touched = true }),
-                              surfaced: Binding(get: { up }, set: { setSurfaced($0) }),
-                              width: 104,
-                              allowSink: Sea.canSink(thing),
-                              hasDeadline: effectiveDue != nil,
-                              showFloater: effectiveKind == .idea)
+        VStack(alignment: .leading, spacing: 0) {
+            // What it is on the left, its deadline on the right: type a date or time straight in ("fri 3pm", "dec 4", "in 2h").
+            // The rest unfolds only when it matters: quick picks while empty, time presets on request, the month on request,
+            // and once there's a deadline, when it should surface.
+            HStack(spacing: 8) {
+                RailKindSwitch(kind: Binding(get: { effectiveKind }, set: { setKind($0) }))
+                    .padding(3)
+                    .background(Ink.ivory.opacity(0.045), in: RoundedRectangle(cornerRadius: Self.controlRadius))
                 Spacer(minLength: 0)
-                toggle(effectiveDue == nil ? "calendar" : "calendar.badge.clock", on: effectiveDue != nil, help: "Due date") {
-                    withAnimation(.spring(response: 0.25)) {
-                        showWeather.toggle()
-                        if !showWeather { showCalendar = false }
-                    }
-                }
+                dateField
             }
-            HStack(spacing: 7) {
-                gauge
-                ZStack(alignment: .leading) {
-                    if text.isEmpty {
-                        Text("Drop a task or creature…")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(Ink.dim.opacity(0.8))
-                            .padding(.horizontal, 10)
-                            .allowsHitTesting(false)
-                    }
-                    TextField("", text: $text)
-                        .accessibilityLabel("Drop a task or creature")
-                        .textFieldStyle(.plain).font(.system(size: 14, weight: .medium)).foregroundStyle(Ink.ivory)
-                        .focused($focused)
-                        .padding(.horizontal, 10).frame(height: 32)
+            dateExtras
+            Color.clear.frame(height: 12)
+
+            HStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: 1) {
+                    // Native prompts, not a Text laid under an empty field: the field's own placeholder starts exactly where
+                    // typing does, so the caret sits just before it instead of cutting through its first letter.
+                    TextField("Drop a task or creature", text: $text,
+                              prompt: Text("Drop a task or creature…").foregroundStyle(Ink.dim.opacity(0.75)))
+                        .labelsHidden()
+                        .textFieldStyle(.plain).font(.system(size: 15, weight: .semibold)).foregroundStyle(Ink.ivory)
+                        .tint(Ink.brass)
+                        .focused($focusedField, equals: .title)
+                        .frame(height: 24)
                         .onSubmit(drop)
-                        .onKeyPress(.tab) { setKind(effectiveKind == .task ? .idea : .task); return .handled }
                         .onKeyPress(.escape, action: handleEscapeKey)
                         .onKeyPress(.upArrow) { step(up: true); return .handled }
                         .onKeyPress(.downArrow) { step(up: false); return .handled }
+                    TextField("Description", text: $detail,
+                              prompt: Text(Capture.isLongTitle(parsed.title) ? "Long title? Keep it short and put the rest here" : "Add a description")
+                                .foregroundStyle(Ink.dim.opacity(0.7)))
+                        .labelsHidden()
+                        .textFieldStyle(.plain).font(.system(size: 12.5)).foregroundStyle(Ink.ivory.opacity(0.78))
+                        .tint(Ink.brass)
+                        .focused($focusedField, equals: .description)
+                        .frame(height: 20)
+                        .onSubmit(drop)
+                        .onKeyPress(.escape, action: handleEscapeKey)
                 }
-                .frame(height: 32)
-                .background(Ink.inset, in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(focused ? Ink.brass.opacity(0.85) : Ink.hairline, lineWidth: focused ? 1.4 : 1).shadow(color: Ink.brass.opacity(focused ? 0.32 : 0), radius: 4))
+            }
+            HStack(spacing: 8) {
+                gauge
+                BuoyancyFader(buoyancy: Binding(get: { buoyancy }, set: { buoyancy = $0; touched = true }),
+                              surfaced: Binding(get: { up }, set: { setSurfaced($0) }),
+                              width: nil,
+                              allowSink: Sea.canSink(thing, meta: effectiveMeta),
+                              hasDeadline: effectiveDue != nil,
+                              deadline: effectiveDue,
+                              hasTime: effectiveHasTime,
+                              created: draftStamp,
+                              manualLead: earlyDays != nil || leadMinutes != nil,
+                              showFloater: effectiveKind == .idea)
                 Button(up ? "Float" : "Sink", action: drop)
-                    .buttonStyle(BevelButtonStyle(tint: up ? Ink.brass : Ink.teal, enabled: canDrop, height: 32))
+                    .buttonStyle(BevelButtonStyle(tint: up ? Ink.brass : Ink.teal, enabled: canDrop, height: 28))
                     .disabled(!canDrop)
+                    .padding(.leading, 6)
+            }
+            .padding(.top, 16)   // room for the fader's short label riding above the track
+            if let problem = model.problem {
+                Text(problem).font(Ink.rounded(10, .regular)).foregroundStyle(Ink.coral).padding(.top, 6)
             }
         }
         .padding(Self.panelPadding)
-        .frame(width: 318)
+        .frame(width: Self.width)
         .background(
             Self.panelShape
                 .fill(Ink.glass)
@@ -910,39 +1564,79 @@ struct CapturePanel: View {
                 .allowsHitTesting(false)
         }
         .shadow(color: .black.opacity(0.50), radius: 16, y: 8)
+        .background(CaptureKeyCatcher(handle: captureTabOrder).frame(width: 1, height: 1).allowsHitTesting(false))
         .onAppear {
-            if let held = model.heldCaptureText { text = held; parsed = Capture.parse(held) }
+            if let state = model.captureState {
+                text = state.text; detail = state.detail; kind = state.kind; buoyancy = state.buoyancy
+                keepUp = state.keepUp; touched = state.touched; due = state.due; hasTime = state.hasTime
+                earlyDays = state.earlyDays; leadMinutes = state.leadMinutes
+                dateText = state.dateText; dateBad = state.dateBad; inlineDue = state.inlineDue
+                draftID = state.draftID; draftStamp = state.draftStamp
+                parseTitle()
+                focusedField = .title
+                publish()
+                return
+            }
+            if let held = model.heldCaptureText { text = held; parseTitle() }
             let d = UserDefaults.standard
             let dueDays = d.integer(forKey: "HoldCaptureDueDays")
             if dueDays > 0 {
                 due = Calendar.current.date(byAdding: .day, value: dueDays, to: .now).map { Sea.deadline(on: $0) }
+                hasTime = false
                 if let due { calendarMonth = due }
                 keepUp = false
-                showWeather = true
-            } else if d.bool(forKey: "HoldCaptureWeather") {
-                showWeather = true
             }
-            if d.bool(forKey: "HoldCaptureCalendar") {
-                showWeather = true
-                showCalendar = true
-            }
+            if d.bool(forKey: "HoldCaptureCalendar") { showCalendar = true }
             if d.bool(forKey: "HoldCaptureCreature") { kind = .idea; applyDefaults() }
-            focused = !d.bool(forKey: "HoldCaptureNoFocus")
+            if !d.bool(forKey: "HoldCaptureNoFocus") { focusedField = .title }
             // The click on the submarine is still being handled when the hatch appears, and the sea keeps focus
             // through it. Ask again once it's done, so typing goes straight into the hatch.
-            if focused {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { focused = true }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { if !dateFocused { focused = true } }
+            if focusedField == .title {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: focusTitleOnOpen)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: focusTitleOnOpen)
             }
             draftStamp = .now
             publish()
         }
-        .onChange(of: text) { parsed = Capture.parse(text) }
+        .onChange(of: focusedField) { oldField, field in
+            if field == .date {
+                showQuickPicks = true
+                if dateText.isEmpty, let current = effectiveDue {
+                    dateText = Say.editableDeadline(current, hasTime: effectiveHasTime)
+                }
+            } else {
+                if oldField == .date {
+                    let trimmed = dateText.trimmingCharacters(in: .whitespaces)
+                    if !trimmed.isEmpty {
+                        if let resolved = Capture.deadline(from: trimmed) {
+                            setDue(resolved.date, hasTime: resolved.hasTime)
+                            calendarMonth = max(.now, resolved.date)
+                            dateText = ""
+                            dateBad = false
+                        } else {
+                            dateBad = true
+                        }
+                    }
+                }
+                if field != nil {
+                    showQuickPicks = false
+                    showTimePicks = false
+                }
+            }
+        }
+        .onChange(of: text) { parseTitle(); publish() }
+        .onChange(of: detail) { if detail.count > Store.descriptionLimit { detail = String(detail.prefix(Store.descriptionLimit)) }; publish() }
+        .onChange(of: dateText) { publish() }
+        .onChange(of: dateBad) { publish() }
+        .onChange(of: hasTime) { publish() }
+        .onChange(of: effectiveHasTime) { _, timed in if !timed { leadMinutes = nil } }
+        .onChange(of: leadMinutes) { publish() }
+        .onChange(of: touched) { publish() }
         .onChange(of: thing) { publish() }
         .onChange(of: thing.kind) { applyDefaults() }
         .onChange(of: thing.due != nil) { applyDefaults() }
         .onKeyPress(.escape, action: handleEscapeKey)
-        .onExitCommand { model.escapeCapture() }
+        .onExitCommand { model.escapeCapture(in: mode) }
     }
 
     private func setKind(_ newKind: Kind) {
@@ -952,11 +1646,43 @@ struct CapturePanel: View {
         kind = newKind
     }
 
-    private func setDue(_ newDue: Date?) {
+    private func setDue(_ newDue: Date?, hasTime newHasTime: Bool = false) {
         due = newDue
+        hasTime = newDue != nil ? newHasTime : false
+        if newDue == nil {
+            earlyDays = nil
+            leadMinutes = nil
+            showTimePicks = false
+        } else if !newHasTime {
+            leadMinutes = nil
+        }
         if parsed.due != nil {
             text = Capture.strippingDueToken(text)
+            inlineDue = nil
+        } else if let pending = inlineDue, newDue != nil {
+            text = Capture.strippingInlineDue(text, inlineDue: pending)
+            inlineDue = nil
         }
+    }
+
+    private func applyPresetTime(hour: Int?, minute: Int = 0) {
+        let cal = Calendar.current
+        let now = Date()
+        let base = effectiveDue ?? now
+        if let hour {
+            var timed = Sea.deadline(on: base, hour: hour, minute: minute, calendar: cal)
+            if cal.isDate(base, inSameDayAs: now) && timed <= now,
+               let tomorrow = cal.date(byAdding: .day, value: 1, to: base) {
+                timed = Sea.deadline(on: tomorrow, hour: hour, minute: minute, calendar: cal)
+            }
+            setDue(timed, hasTime: true)
+            calendarMonth = max(now, timed)
+        } else {
+            let eod = Sea.deadline(on: base, calendar: cal)
+            setDue(eod, hasTime: false)
+            calendarMonth = max(now, eod)
+        }
+        dateText = ""; dateBad = false; showQuickPicks = false
     }
 
     private func setSurfaced(_ newValue: Bool) {
@@ -968,7 +1694,7 @@ struct CapturePanel: View {
     }
 
     private var gauge: some View {
-        let days = Sea.daysUntilUp(thing)
+        let days = Sea.daysUntilUp(thing, meta: effectiveMeta)
         return Button { setSurfaced(!effectivePinned) } label: {
             ZStack {
                 Circle().fill(Ink.inset)
@@ -989,7 +1715,7 @@ struct CapturePanel: View {
                 Circle().inset(by: 2.2).trim(from: 0, to: 1 - Sea.depth(days: days))
                     .stroke(up ? Ink.brass : Ink.teal, style: StrokeStyle(lineWidth: 2.6, lineCap: .round))
                     .rotationEffect(.degrees(-90))
-                Text(Sea.isFloater(thing) && !up ? "Float" : Say.gauge(days)).font(Ink.mono(8.5, .medium)).foregroundStyle(Sea.isFloater(thing) && !up ? Ink.bloom : Ink.ivory)
+                Text(Sea.isFloater(thing) && !up ? "Float" : Say.gauge(days)).font(Ink.mono(8.5, .medium)).lineLimit(1).minimumScaleFactor(0.6).frame(width: Self.gaugeDiameter - 5).foregroundStyle(Sea.isFloater(thing) && !up ? Ink.bloom : Ink.ivory)
             }
             .frame(width: Self.gaugeDiameter, height: Self.gaugeDiameter)
             .contentShape(Circle())
@@ -998,166 +1724,277 @@ struct CapturePanel: View {
         .help(up ? "Lands on the surface. Click to sink it." : Sea.isFloater(thing) ? "A curious floater. It wanders up for a look around. Click to keep it on the surface." : days > 3650 ? "Rests in the Still Deep until you bring it up. Click to keep it on the surface." : "Comes back up \(Say.span(days)). Click to keep it on the surface.")
     }
 
-    private var weatherTray: some View {
-        let parsedInput = Capture.date(from: dateText)
-        let matchedChip = effectiveDue.map { d in [1, 3, 7, 30].contains(Sea.calendarDays(from: .now, to: d)) } ?? false
-        let customDate = !dateFocused && !matchedChip ? effectiveDue : nil
-        let customConfirmed = parsedInput != nil || (dateText.isEmpty && customDate != nil)
-        return VStack(alignment: .leading, spacing: 5) {
-            if showCalendar {
-                CaptureCalendar(month: $calendarMonth, selected: effectiveDue) { picked in
-                    let target = Sea.deadline(on: picked)
-                    setDue(target)
-                    let calDays = Sea.calendarDays(from: .now, to: target)
-                    dateText = [1, 3, 7, 30].contains(calDays) ? "" : Say.shortDate(target)
-                    dateBad = false
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) { showCalendar = false }
-                    focused = true
-                }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+    private var dateConfirmed: Bool { Capture.deadline(from: dateText) != nil || (dateText.isEmpty && effectiveDue != nil) }
+
+    private var dateTextWidth: CGFloat {
+        if dateFocused || !dateText.isEmpty { return 112 }
+        if effectiveHasTime { return 108 }
+        if effectiveDue != nil { return 76 }
+        return 76
+    }
+
+    private var dateField: some View {
+        HStack(spacing: 4) {
+            Button {
+                calendarMonth = max(.now, effectiveDue ?? .now)
+                showTimePicks = false
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) { showCalendar.toggle() }
+            } label: {
+                Image(systemName: effectiveDue == nil ? "calendar" : "calendar.badge.clock")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(showCalendar || effectiveDue != nil ? Ink.brass : Ink.ivory.opacity(0.7))
+                    .frame(width: 22, height: 24).contentShape(Rectangle())
             }
-            HStack(spacing: 5) {
-                ForEach([(1, "1d"), (3, "3d"), (7, "1w"), (30, "1m")], id: \.0) { days, label in
-                    chip(label, on: effectiveDue.map { Sea.calendarDays(from: .now, to: $0) == days } ?? false) {
-                        let target = Calendar.current.date(byAdding: .day, value: days, to: .now).map { Sea.deadline(on: $0) }
-                        setDue(target)
-                        dateText = ""
-                        dateBad = false
-                        withAnimation(.spring(response: 0.24)) { showCalendar = false }
-                    }
-                }
-                HStack(spacing: 3) {
-                    ZStack(alignment: .leading) {
-                        if dateText.isEmpty {
-                            Text(customDate.map { Say.shortDate($0) } ?? "fri · dec 18")
-                                .font(Ink.rounded(11, .medium))
-                                .foregroundStyle(customDate != nil ? Ink.ivory : Ink.dim.opacity(0.8))
-                                .padding(.leading, 7)
-                                .allowsHitTesting(false)
+            .buttonStyle(.plain).help("Pick a day from the month")
+            TextField("Deadline", text: Binding(get: { dateText }, set: editDateText),
+                          prompt: Text(dateFocused ? "fri 3pm, 2h…" : effectiveDue.map { Say.shortDeadline($0, hasTime: effectiveHasTime) } ?? "Deadline")
+                            .foregroundStyle(effectiveDue != nil && !dateFocused ? Ink.ivory : Ink.dim.opacity(0.8)))
+                    .labelsHidden()
+                    .textFieldStyle(.plain).font(Ink.rounded(11.5, .semibold)).foregroundStyle(Ink.ivory)
+                    .tint(Ink.brass)
+                    .focused($focusedField, equals: .date)
+                    .frame(height: 24)
+                    .onSubmit {
+                        let trimmed = dateText.trimmingCharacters(in: .whitespaces)
+                        if let resolved = Capture.deadline(from: trimmed) {
+                            setDue(resolved.date, hasTime: resolved.hasTime)
+                            calendarMonth = max(.now, resolved.date)
+                            dateText = ""
+                            dateBad = false
+                            showQuickPicks = false
+                            showTimePicks = false
+                            focusedField = .title
+                        } else if !trimmed.isEmpty {
+                            dateBad = true
+                        } else {
+                            showQuickPicks = false
+                            showTimePicks = false
+                            focusedField = .title
                         }
-                        TextField("", text: Binding(get: { dateText }, set: editDateText))
-                            .accessibilityLabel("Deadline date")
-                            .textFieldStyle(.plain).font(Ink.rounded(11, .medium)).foregroundStyle(Ink.ivory)
-                            .focused($dateFocused)
-                            .padding(.leading, 7).padding(.trailing, 2).frame(height: 22)
-                            .onSubmit {
-                                let trimmed = dateText.trimmingCharacters(in: .whitespaces)
-                                if let d = Capture.date(from: trimmed) {
-                                    setDue(d)
-                                    calendarMonth = max(.now, d)
-                                    let calDays = Sea.calendarDays(from: .now, to: d)
-                                    dateText = [1, 3, 7, 30].contains(calDays) ? "" : Say.shortDate(d)
-                                    dateBad = false
-                                    dateFocused = false
-                                    focused = true
-                                } else if !trimmed.isEmpty {
-                                    dateBad = true
-                                } else {
-                                    dateFocused = false
-                                    focused = true
-                                }
-                            }
-                            .onKeyPress(.escape, action: handleEscapeKey)
                     }
-                    if customConfirmed {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 8.5, weight: .bold))
-                            .foregroundStyle(Ink.brass)
-                            .padding(.trailing, 5)
-                            .accessibilityLabel("Date recognized")
-                    } else if dateBad {
-                        Image(systemName: "exclamationmark")
-                            .font(.system(size: 8.5, weight: .bold))
-                            .foregroundStyle(Ink.coral)
-                            .padding(.trailing, 5)
-                            .accessibilityLabel("Date not recognized")
-                    }
-                }
-                .frame(height: 22)
-                .background(Ink.inset, in: RoundedRectangle(cornerRadius: Self.chipRadius))
-                .overlay(RoundedRectangle(cornerRadius: Self.chipRadius).stroke(
-                    dateBad ? Ink.coral.opacity(0.75) : (customConfirmed ? Ink.brass.opacity(0.65) : Ink.hairline),
-                    lineWidth: (dateBad || customConfirmed) ? 1.1 : 0.9
-                ))
+                    .onKeyPress(.escape, action: handleEscapeKey)
+                    .frame(width: dateTextWidth)
+            if invalidDate {
+                Image(systemName: "exclamationmark").font(.system(size: 8.5, weight: .bold)).foregroundStyle(Ink.coral)
+                    .accessibilityLabel("Deadline not recognized")
+            } else if effectiveDue != nil {
                 Button {
-                    let now = Date()
-                    calendarMonth = max(now, effectiveDue ?? now)
-                    withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) { showCalendar.toggle() }
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                        showCalendar = false
+                        showTimePicks.toggle()
+                    }
                 } label: {
-                    Image(systemName: "calendar")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .frame(width: 22, height: 22)
-                        .foregroundStyle(showCalendar ? Ink.buttonText : Ink.ivory)
-                        .background(showCalendar ? Ink.brass : Ink.card, in: RoundedRectangle(cornerRadius: Self.chipRadius))
-                        .overlay(RoundedRectangle(cornerRadius: Self.chipRadius).stroke(showCalendar ? Color.clear : Ink.hairline))
+                    Image(systemName: "clock")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(showTimePicks || effectiveHasTime ? Ink.brass : Ink.dim)
+                        .frame(width: 16, height: 24).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("Pick a date from a calendar")
-                if effectiveDue != nil {
-                    Button {
-                        setDue(nil); dateText = ""; dateBad = false
-                        withAnimation(.spring(response: 0.24)) { showCalendar = false }
-                    } label: {
-                        Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
-                    }
-                    .buttonStyle(.plain).foregroundStyle(Ink.dim)
-                }
-            }
-            if effectiveDue != nil {
-                HStack(spacing: 4) {
-                    Text("Surface").font(Ink.rounded(10.5, .semibold)).foregroundStyle(Ink.dim)
-                    chip("Auto · \(Sea.leadDays({ var t = thing; t.earlyDays = nil; return t }()))d", on: earlyDays == nil, accent: Ink.teal) { earlyDays = nil }
-                    ForEach([(0, "On the day"), (1, "1d"), (3, "3d"), (7, "1w")], id: \.0) { days, label in
-                        chip(label, on: earlyDays == days, accent: Ink.teal) { earlyDays = days }
-                    }
-                }
+                .help(effectiveHasTime ? "Change or clear time" : "Add a time")
+                Button {
+                    setDue(nil); dateText = ""; dateBad = false; showQuickPicks = false; showTimePicks = false
+                    withAnimation(.spring(response: 0.24)) { showCalendar = false }
+                } label: { Image(systemName: "xmark").font(.system(size: 8.5, weight: .bold)).frame(width: 14, height: 24).contentShape(Rectangle()) }
+                .buttonStyle(.plain).foregroundStyle(Ink.dim).help("No deadline")
+            } else {
+                Color.clear.frame(width: 14, height: 1)
             }
         }
-        .padding(Self.trayPadding).frame(maxWidth: .infinity, alignment: .leading)
-        .background(Ink.inset, in: RoundedRectangle(cornerRadius: Self.controlRadius))
-        .overlay(RoundedRectangle(cornerRadius: Self.controlRadius).stroke(Ink.hairline))
+        .padding(.leading, 3).padding(.trailing, 6)
+        .frame(height: 30)
+        .background(Ink.ivory.opacity(0.045), in: RoundedRectangle(cornerRadius: Self.controlRadius))
+        .overlay(alignment: .bottom) {
+            // Only the state speaks: brass once a deadline is caught, coral when it isn't.
+            if invalidDate || (dateFocused && dateConfirmed) {
+                Rectangle().fill(invalidDate ? Ink.coral.opacity(0.8) : Ink.brass.opacity(0.7)).frame(height: 1).padding(.horizontal, 8)
+            }
+        }
+        .animation(.easeOut(duration: 0.15), value: effectiveDue)
+        .animation(.easeOut(duration: 0.15), value: effectiveHasTime)
+        .animation(.easeOut(duration: 0.15), value: dateFocused)
+    }
+
+    private var timePresetStops: [(Int, String)] {
+        let hours = [9, 12, 15, 17, 20]
+        return hours.map { h in
+            if Say.uses24HourClock { return (h, String(format: "%02d:00", h)) }
+            let h12 = h % 12 == 0 ? 12 : h % 12
+            return (h, "\(h12) \(h < 12 ? "AM" : "PM")")
+        }
+    }
+
+    private var autoLeadLabel: String {
+        var copy = thing
+        copy.earlyDays = nil
+        let autoMeta = effectiveHasTime ? effectiveDue.map { DeadlineMeta(due: $0, hasTime: true, leadMinutes: nil) } : nil
+        let mins = Sea.autoLeadMinutes(copy, meta: autoMeta)
+        if mins == 0 { return effectiveHasTime ? "Auto · at time" : "Auto · on day" }
+        return "Auto · \(Say.lead(mins, hasTime: effectiveHasTime))"
+    }
+
+    /// What the deadline unfolds under the top row: quick picks while empty, time presets on request, the month on
+    /// request, and once there's a deadline, when it should surface.
+    @ViewBuilder private var dateExtras: some View {
+        VStack(alignment: .trailing, spacing: 6) {
+            if showCalendar {
+                CaptureCalendar(
+                    month: $calendarMonth,
+                    selected: effectiveDue,
+                    hasTime: effectiveHasTime,
+                    pickDate: { picked in
+                        let next: Date
+                        if effectiveHasTime, let current = effectiveDue {
+                            let c = Calendar.current.dateComponents([.hour, .minute], from: current)
+                            next = Sea.deadline(on: picked, hour: c.hour ?? 17, minute: c.minute ?? 0)
+                        } else {
+                            next = Sea.deadline(on: picked)
+                        }
+                        setDue(next, hasTime: effectiveHasTime)
+                        dateText = ""; dateBad = false; showQuickPicks = false
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) { showCalendar = false }
+                        focusedField = .title
+                    },
+                    pickTime: { hour in
+                        applyPresetTime(hour: hour)
+                    }
+                )
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+            if showQuickPicks && effectiveDue == nil && !showCalendar {
+                HStack(spacing: 3.5) {
+                    Text("Deadline").font(Ink.rounded(10.5, .semibold)).foregroundStyle(Ink.dim).lineLimit(1).fixedSize()
+                    ForEach([("Today", "today"), ("Tomorrow", "tomorrow"), ("3 days", "3d"), ("1 week", "1w"), ("1 month", "1m")], id: \.0) { label, phrase in
+                        chip(label, on: false, horizontalPadding: 5.5) {
+                            if let resolved = Capture.deadline(from: phrase) {
+                                setDue(resolved.date, hasTime: resolved.hasTime)
+                                calendarMonth = max(.now, resolved.date)
+                            }
+                            dateText = ""; dateBad = false; showQuickPicks = false
+                            focusedField = .title
+                        }
+                    }
+                }
+                .transition(.opacity)
+            }
+            if showTimePicks && effectiveDue != nil && !showCalendar {
+                let currentHour = effectiveHasTime ? effectiveDue.map { Calendar.current.component(.hour, from: $0) } : nil
+                let currentMin = effectiveHasTime ? effectiveDue.map { Calendar.current.component(.minute, from: $0) } : nil
+                HStack(spacing: 3.5) {
+                    Text("Time").font(Ink.rounded(10.5, .semibold)).foregroundStyle(Ink.dim).lineLimit(1).fixedSize()
+                    if effectiveHasTime {
+                        chip("All day", on: false, accent: Ink.brass, horizontalPadding: 5.5) {
+                            applyPresetTime(hour: nil)
+                            showTimePicks = false
+                            focusedField = .title
+                        }
+                    }
+                    ForEach(timePresetStops, id: \.0) { hour, label in
+                        chip(label, on: effectiveHasTime && currentHour == hour && currentMin == 0, accent: Ink.brass, horizontalPadding: 5.5) {
+                            applyPresetTime(hour: hour)
+                            showTimePicks = false
+                            focusedField = .title
+                        }
+                    }
+                }
+                .transition(.opacity)
+            }
+            if effectiveDue != nil && !showTimePicks && !showCalendar {
+                HStack(spacing: 3) {
+                    Text("Surface before").font(Ink.rounded(10, .semibold)).foregroundStyle(Ink.dim).lineLimit(1).fixedSize()
+                    chip(autoLeadLabel, on: earlyDays == nil && leadMinutes == nil, accent: Ink.teal, horizontalPadding: 5) {
+                        earlyDays = nil
+                        leadMinutes = nil
+                    }
+                    if effectiveHasTime {
+                        ForEach([(0, "At time"), (30, "30m"), (60, "1h"), (180, "3h")], id: \.0) { mins, label in
+                            chip(label, on: leadMinutes == mins, accent: Ink.teal, horizontalPadding: 5) {
+                                leadMinutes = mins
+                                earlyDays = nil
+                            }
+                        }
+                        chip("1d", on: leadMinutes == nil && earlyDays == 1, accent: Ink.teal, horizontalPadding: 5) {
+                            leadMinutes = nil
+                            earlyDays = 1
+                        }
+                    } else {
+                        ForEach([(0, "On day"), (1, "1d"), (3, "3d"), (7, "1w")], id: \.0) { days, label in
+                            chip(label, on: earlyDays == days && leadMinutes == nil, accent: Ink.teal, horizontalPadding: 5.5) {
+                                earlyDays = days
+                                leadMinutes = nil
+                            }
+                        }
+                    }
+                }
+                .help("How early it rises to the surface before the deadline.")
+                .transition(.opacity)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .padding(.top, showCalendar || effectiveDue != nil || showQuickPicks ? 8 : 0)
+        .animation(.spring(response: 0.24, dampingFraction: 0.88), value: showQuickPicks)
+        .animation(.spring(response: 0.24, dampingFraction: 0.88), value: showTimePicks)
+        .animation(.spring(response: 0.24, dampingFraction: 0.88), value: effectiveDue != nil)
+    }
+
+    private func parseTitle() {
+        let result = Capture.parse(text)
+        if let recognized = result.inlineDue {
+            inlineDue = recognized
+        } else if inlineDue?.isPresent(in: text) != true {
+            inlineDue = nil
+        }
+        parsed = result
     }
 
     private func editDateText(_ value: String) {
+        guard value != dateText else { return }
         dateText = value
-        dateBad = false
         let trimmed = value.trimmingCharacters(in: .whitespaces)
         if trimmed.isEmpty {
+            dateBad = false
             setDue(nil)
-        } else if let date = Capture.date(from: trimmed) {
-            setDue(date)
-            calendarMonth = max(.now, date)
+            return
+        }
+        if let resolved = Capture.deadline(from: trimmed) {
+            dateBad = false
+            setDue(resolved.date, hasTime: resolved.hasTime)
+            calendarMonth = max(.now, resolved.date)
+        } else if dateFocused && Capture.isPartialTimeEdit(trimmed) {
+            // Grace period while appending a time (e.g. "Dec 18 3" on the way to "Dec 18 3pm").
+            dateBad = false
+        } else {
+            dateBad = true
+            setDue(nil)
         }
     }
 
-    private func chip(_ label: String, on: Bool, accent: Color = Ink.brass, action: @escaping () -> Void) -> some View {
+    private func chip(_ label: String, on: Bool, accent: Color = Ink.brass, horizontalPadding: CGFloat = 6.5, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(label).font(Ink.rounded(10.5, .semibold)).lineLimit(1).fixedSize()
-                .padding(.horizontal, 6.5).frame(height: 22)
-                .foregroundStyle(on ? Ink.buttonText : Ink.ivory)
-                .background(on ? accent : Ink.card, in: RoundedRectangle(cornerRadius: Self.chipRadius))
-                .overlay(RoundedRectangle(cornerRadius: Self.chipRadius).stroke(on ? Color.clear : Ink.hairline))
+                .padding(.horizontal, horizontalPadding).frame(height: 22)
+                .foregroundStyle(on ? Ink.buttonText : Ink.ivory.opacity(0.8))
+                .background(on ? accent : Ink.ivory.opacity(0.05), in: RoundedRectangle(cornerRadius: Self.chipRadius))
+                .contentShape(RoundedRectangle(cornerRadius: Self.chipRadius))
         }.buttonStyle(.plain)
     }
 
-    private func toggle(_ symbol: String, on: Bool, help: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 11, weight: .semibold))
-                .frame(width: 26, height: 26)
-                .foregroundStyle(on ? Ink.buttonText : Ink.ivory)
-                .background(on ? Ink.brass : Ink.card, in: RoundedRectangle(cornerRadius: Self.controlRadius))
-                .overlay(RoundedRectangle(cornerRadius: Self.controlRadius).stroke(on ? Color.clear : Ink.hairline))
-        }.buttonStyle(.plain).help(help)
+    private func publish() {
+        guard model.isCapturing(in: mode) else { return }
+        model.captureState = .init(text: text, detail: detail, kind: kind, buoyancy: buoyancy,
+                                   keepUp: keepUp, touched: touched, due: due, hasTime: hasTime,
+                                   earlyDays: earlyDays, leadMinutes: leadMinutes,
+                                   dateText: dateText, dateBad: dateBad, inlineDue: inlineDue,
+                                   draftID: draftID, draftStamp: draftStamp)
+        model.draft = canDrop ? thing : nil
+        model.draftMeta = canDrop ? effectiveMeta : nil
     }
-
-    private func publish() { model.draft = canDrop ? thing : nil }
 
     /// Until the person touches the fader: a plain task floats now, a creature drifts down to the Still Deep
     /// (unless it has a date), and a dated task sinks until its lead time before the deadline.
     private func applyDefaults() {
         guard !touched else { return }
         let k = parsed.kind ?? kind
-        let dated = (parsed.due ?? due) != nil
+        let dated = effectiveDue != nil
         keepUp = k == .task && !dated
         buoyancy = Sea.defaultBuoyancy(kind: k, dated: dated)
     }
@@ -1179,16 +2016,65 @@ struct CapturePanel: View {
         guard canDrop else { return }
         var t = thing
         t.id = UUID(); t.sunkAt = .now; t.created = .now; t.updated = .now
+        // Keep the draft when the save fails: the problem shows in the hatch and Return tries again.
+        guard model.add(t, description: [parsed.description, detail].filter { !$0.isEmpty }.joined(separator: " · "),
+                        deadlineMeta: effectiveMeta, fromHatch: mode) else { return }
+        SoundEffects.shared.play(.drop)
         draftID = UUID()
         model.draft = nil
-        model.add(t)
-        text = ""; parsed = Capture.parse(""); due = nil; dateText = ""; dateBad = false; earlyDays = nil; showWeather = false; showCalendar = false; touched = false; applyDefaults()
+        model.draftMeta = nil
+        text = ""; detail = ""; parsed = Capture.parse(""); inlineDue = nil
+        due = nil; hasTime = false; dateText = ""; dateBad = false; earlyDays = nil; leadMinutes = nil
+        showCalendar = false; showQuickPicks = false; showTimePicks = false; touched = false; applyDefaults()
         withAnimation(.spring(response: 0.3)) { model.captureOpen = false }
     }
 
-    private func handleEscapeKey() -> KeyPress.Result {
-        model.escapeCapture() ? .handled : .ignored
+    private func focusTitleOnOpen() {
+        if focusedField == nil || focusedField == .title { focusedField = .title }
     }
+
+    private func captureTabOrder(_ event: NSEvent) -> Bool {
+        guard event.keyCode == 48, model.isCapturing(in: mode) else { return false }
+        let modifiers = event.modifierFlags.intersection([.shift, .command, .control, .option])
+        let next: Field
+        switch (focusedField, modifiers) {
+        case (.title, []), (.date, .shift): next = .description
+        case (.description, []): next = .date
+        case (.description, .shift): next = .title
+        default: return false
+        }
+        focusedField = next
+        return true
+    }
+
+    private func handleEscapeKey() -> KeyPress.Result {
+        model.escapeCapture(in: mode) ? .handled : .ignored
+    }
+}
+
+private struct CaptureKeyCatcher: NSViewRepresentable {
+    var handle: (NSEvent) -> Bool
+
+    final class HookView: NSView {
+        var handle: (NSEvent) -> Bool = { _ in false }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            super.viewWillMove(toWindow: newWindow)
+            if newWindow == nil {
+                (window as? CaptureKeyWindow)?.captureKeyHandler = nil
+            }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            (window as? CaptureKeyWindow)?.captureKeyHandler = { [weak self] event in
+                self?.handle(event) == true
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> HookView { HookView() }
+    func updateNSView(_ view: HookView, context: Context) { view.handle = handle }
 }
 
 /// Compact inline month calendar for the hatch's deadline tray. Lives inside the panel so picking a date never
@@ -1196,7 +2082,9 @@ struct CapturePanel: View {
 private struct CaptureCalendar: View {
     @Binding var month: Date
     var selected: Date?
-    var pick: (Date) -> Void
+    var hasTime: Bool = false
+    var pickDate: (Date) -> Void
+    var pickTime: (Int?) -> Void
     @State private var hoveredDay: Int?
     private let cal = Calendar.current
 
@@ -1230,6 +2118,15 @@ private struct CaptureCalendar: View {
         return Array(repeating: nil, count: leading) + range.map { Optional($0) }
     }
 
+    private var timePresets: [(Int, String)] {
+        let hours = [9, 12, 15, 17]
+        return hours.map { h in
+            if Say.uses24HourClock { return (h, String(format: "%02d:00", h)) }
+            let h12 = h % 12 == 0 ? 12 : h % 12
+            return (h, "\(h12) \(h < 12 ? "AM" : "PM")")
+        }
+    }
+
     private func stepMonth(_ delta: Int) {
         if let next = cal.date(byAdding: .month, value: delta, to: monthStart) {
             month = next
@@ -1238,6 +2135,8 @@ private struct CaptureCalendar: View {
 
     var body: some View {
         let cols = Array(repeating: GridItem(.flexible(), spacing: 2), count: 7)
+        let selectedHour = hasTime ? selected.map { cal.component(.hour, from: $0) } : nil
+        let selectedMinute = hasTime ? selected.map { cal.component(.minute, from: $0) } : nil
         VStack(spacing: 4) {
             HStack {
                 Button { stepMonth(-1) } label: {
@@ -1273,7 +2172,7 @@ private struct CaptureCalendar: View {
                         let isToday = cal.isDate(date, inSameDayAs: todayStart)
                         let isSelected = selected.map { cal.isDate(date, inSameDayAs: $0) } ?? false
                         let isHovered = hoveredDay == day && !isPast && !isSelected
-                        Button { pick(date) } label: {
+                        Button { pickDate(date) } label: {
                             Text("\(day)")
                                 .font(Ink.rounded(11, isSelected || isToday ? .semibold : .medium))
                                 .monospacedDigit()
@@ -1299,10 +2198,37 @@ private struct CaptureCalendar: View {
                     }
                 }
             }
+
+            Rectangle().fill(Ink.hairline).frame(height: 1).padding(.top, 2)
+            HStack(spacing: 4) {
+                Text("Time")
+                    .font(Ink.rounded(10.5, .semibold))
+                    .foregroundStyle(Ink.dim)
+                Spacer(minLength: 4)
+                timeChip("All day", on: selected != nil && !hasTime) { pickTime(nil) }
+                ForEach(timePresets, id: \.0) { hour, label in
+                    timeChip(label, on: hasTime && selectedHour == hour && selectedMinute == 0) {
+                        pickTime(hour)
+                    }
+                }
+            }
+            .padding(.top, 3)
+            .transaction { $0.animation = nil }
         }
-        .padding(.horizontal, 6).padding(.vertical, 6)
-        .background(Ink.card.opacity(0.65), in: RoundedRectangle(cornerRadius: CapturePanel.chipRadius))
-        .overlay(RoundedRectangle(cornerRadius: CapturePanel.chipRadius).stroke(Ink.hairline))
+        .padding(.vertical, 2)
+    }
+
+    private func timeChip(_ label: String, on: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(Ink.rounded(10.5, .semibold))
+                .lineLimit(1).fixedSize()
+                .padding(.horizontal, 6.5).frame(height: 22)
+                .foregroundStyle(on ? Ink.buttonText : Ink.ivory.opacity(0.8))
+                .background(on ? Ink.brass : Ink.ivory.opacity(0.05), in: RoundedRectangle(cornerRadius: CapturePanel.chipRadius))
+                .contentShape(RoundedRectangle(cornerRadius: CapturePanel.chipRadius))
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -1314,25 +2240,25 @@ private struct PanelHeightKey: PreferenceKey {
 /// The panel anchored so its bottom edge sits just above the hatch; opening the deadline tray grows it upward.
 struct HatchAnchored: View {
     @ObservedObject var model: SeaModel
-    let index: Int
+    let mode: SeaScene.Mode
     @State private var panelHeight: CGFloat = 86
 
     var body: some View {
         GeometryReader { geo in
-            let panelW: CGFloat = 318
-            let margin: CGFloat = 8
-            let topMargin: CGFloat = index == 1 ? 34 : 8
-            let hatch = model.hatch[index]
+            let panelW = CapturePanel.width
+            let margin: CGFloat = 12
+            let topMargin: CGFloat = mode == .chart ? 34 : 12
+            let hatch = model.hatch[mode.hatchIndex]
             let halfW = panelW / 2
             let x = min(max(hatch.x, halfW + margin), max(halfW + margin, geo.size.width - halfW - margin))
             let maxBottom = max(topMargin + panelHeight, geo.size.height - margin)
             let bottomY = min(max(hatch.y - 6, topMargin + panelHeight), maxBottom)
-            if model.captureOpen {
+            if model.isCapturing(in: mode) {
                 Color.clear
                     .frame(width: panelW, height: bottomY)
                     .allowsHitTesting(false)
                     .overlay(alignment: .bottom) {
-                        CapturePanel(model: model)
+                        CapturePanel(model: model, mode: mode)
                             .background(GeometryReader { p in
                                 Color.clear.preference(key: PanelHeightKey.self, value: p.size.height)
                             })
@@ -1343,7 +2269,7 @@ struct HatchAnchored: View {
             }
         }
         .onPreferenceChange(PanelHeightKey.self) { if $0 > 0 { panelHeight = $0 } }
-        .animation(.spring(response: 0.38, dampingFraction: 0.72), value: model.captureOpen)
+        .animation(.spring(response: 0.38, dampingFraction: 0.72), value: model.isCapturing(in: mode))
     }
 }
 
@@ -1410,15 +2336,40 @@ struct UndoToast: View {
         if let gone = model.lastGone {
             HStack(spacing: 8) {
                 Image(systemName: gone.how == .settled ? "bird" : "water.waves").font(.system(size: 11))
-                Text("\(gone.how == .settled ? "Settled" : "Drifted away") “\(gone.thing.title)”").lineLimit(1)
+                Text(gone.rider.map { "Settled “\($0.title)” and “\(gone.thing.title)”" }
+                     ?? "\(gone.how == .settled ? "Settled" : "Discarded") “\(gone.thing.title)”")
+                    .lineLimit(1).truncationMode(.middle)
                 Button("Undo") { model.undo() }
                     .buttonStyle(BevelButtonStyle(tint: Ink.ivory.opacity(0.9), capsule: true))
             }
             .font(Ink.rounded(11.5, .medium)).foregroundStyle(Ink.ivory)
-            .padding(.leading, 12).padding(.trailing, 4).padding(.vertical, 4)
+            .padding(.leading, 14).padding(.trailing, 5).padding(.vertical, 5)
             .background(Ink.glass, in: Capsule()).overlay(Capsule().stroke(Ink.hairline))
             .background(UndoShortcutCatcher(active: shortcutEnabled) { model.undo() }.frame(width: 0, height: 0))
             .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+}
+
+/// A downloaded, verified update waiting for a restart: one quiet brass-rimmed capsule, never an alert.
+struct UpdateReady: View {
+    @ObservedObject var updates: SubmarineUpdates
+    var body: some View {
+        if let version = updates.readyVersion {
+            Button { updates.restartToUpdate() } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.triangle.2.circlepath").font(.system(size: 9.5, weight: .bold))
+                    Text("Restart to update")
+                }
+                .font(Ink.rounded(11, .semibold)).foregroundStyle(Ink.ivory)
+                .padding(.horizontal, 10).frame(height: PopupRoot.buttonSize)
+                .background(Color(red: 0.04, green: 0.09, blue: 0.14).opacity(0.46), in: Capsule())
+                .overlay(Capsule().strokeBorder(LinearGradient(colors: [Ink.ivory.opacity(0.40), Ink.brass.opacity(0.24)], startPoint: .top, endPoint: .bottom), lineWidth: 0.9))
+                .shadow(color: .black.opacity(0.22), radius: 2.5, y: 1)
+            }
+            .buttonStyle(.plain)
+            .help("Submarine \(version) is downloaded. Restart to install it; your sea stays as it is.")
+            .transition(.opacity.combined(with: .scale(scale: 0.9)))
         }
     }
 }
@@ -1429,16 +2380,48 @@ struct PopupRoot: View {
     /// Concentric corner: the expand button's circle shares its centre with the popup's corner arc
     /// (corner radius = button radius + inset), so the gap between the two curves is even all the way round.
     static let buttonSize: CGFloat = 26
-    static let buttonInset: CGFloat = 7
+    static let buttonInset: CGFloat = 10
     static let cornerRadius: CGFloat = buttonSize / 2 + buttonInset
     @ObservedObject var model: SeaModel
+    @ObservedObject var updates: SubmarineUpdates
     @ObservedObject private var tips = Tips.shared
     var body: some View {
         ZStack {
             SeaSpriteView(mode: .popup, model: model, paused: !model.popupVisible)
-            HatchAnchored(model: model, index: 0)
+            HatchAnchored(model: model, mode: .popup)
             VStack {
                 HStack {
+                    UpdateReady(updates: updates)
+                    if !model.isCapturing(in: .popup),
+                       model.showWeatherClouds,
+                       let sel = model.selected,
+                       sel.kind == .task,
+                       sel.due != nil,
+                       Sea.isUp(sel, meta: model.deadlineMeta(for: sel)) {
+                        let stack = model.buoyStacks.first(where: { $0.members.contains(sel.id) })
+                        let targetIDs = stack?.members ?? [sel.id]
+                        let hidden = targetIDs.allSatisfy { model.hiddenClouds.contains($0) }
+                        Button {
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                model.setCloudsHidden(!hidden, for: targetIDs)
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: hidden ? "cloud" : "cloud.slash")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text(hidden ? "Show cloud" : "Clear cloud")
+                                    .font(Ink.rounded(10.5, .semibold))
+                            }
+                            .foregroundStyle(Ink.ivory.opacity(0.92))
+                            .padding(.horizontal, 9).frame(height: PopupRoot.buttonSize)
+                            .background(Color(red: 0.04, green: 0.09, blue: 0.14).opacity(0.46), in: Capsule())
+                            .overlay(Capsule().strokeBorder(LinearGradient(colors: [Ink.ivory.opacity(0.36), Ink.brass.opacity(0.22)], startPoint: .top, endPoint: .bottom), lineWidth: 0.9))
+                            .shadow(color: .black.opacity(0.22), radius: 2.5, y: 1)
+                        }
+                        .buttonStyle(.plain)
+                        .help(hidden ? "Bring back the weather cloud for this task" : "Clear the weather cloud for this task (or drag/scroll the cloud away)")
+                        .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                    }
                     Spacer()
                     Button { model.openWindow() } label: {
                         Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 10.5, weight: .bold))
@@ -1451,15 +2434,18 @@ struct PopupRoot: View {
                 }
                 .padding(.top, PopupRoot.buttonInset).padding(.horizontal, PopupRoot.buttonInset)
                 Spacer()
-                UndoToast(model: model, shortcutEnabled: model.popupVisible).padding(.horizontal, 10).padding(.bottom, 14)
+                UndoToast(model: model, shortcutEnabled: model.popupVisible).padding(.horizontal, 14).padding(.bottom, 16)
             }
             // A tip's card, unrolled above its bottle (the bottle itself floats in the sea scene).
-            if !model.captureOpen {
+            if !model.isCapturing(in: .popup) {
                 TipCard(tips: tips).animation(.spring(response: 0.32, dampingFraction: 0.8), value: tips.open)
             }
         }
-        .frame(width: 360, height: 420)
-        .onChange(of: model.captureOpen) { if model.captureOpen { tips.done(.dropIn); tips.movedOn() } else { tips.evaluate(model) } }
+        .frame(width: SeaScene.popupSize.width, height: SeaScene.popupSize.height)
+        .modifier(HintLayer())
+        .onChange(of: model.isCapturing(in: .popup)) { _, open in
+            if open { tips.done(.dropIn); tips.movedOn() } else { tips.evaluate(model) }
+        }
         .onChange(of: model.things.count) { tips.evaluate(model) }
         .clipShape(RoundedRectangle(cornerRadius: PopupRoot.cornerRadius))
         .overlay(
@@ -1484,6 +2470,7 @@ struct WindowRoot: View {
     enum Tab: String, CaseIterable { case sea = "Sea", tides = "Tide Table", settled = "Recently settled", connections = "Connections", settings = "Settings" }
     @ObservedObject var model: SeaModel
     @ObservedObject var services: Services
+    @ObservedObject var updates: SubmarineUpdates
     @State private var hoveredTab: Tab?
     private var tab: Tab { model.windowTab }
 
@@ -1502,7 +2489,7 @@ struct WindowRoot: View {
                         }
                             .font(Ink.rounded(12.5, active ? .semibold : .medium))
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 10).padding(.vertical, 7)
+                            .padding(.horizontal, 12).padding(.vertical, 8)
                             .foregroundStyle(active ? Ink.ivory : Ink.dim)
                             .background(
                                 RoundedRectangle(cornerRadius: 7)
@@ -1526,9 +2513,10 @@ struct WindowRoot: View {
                     .onHover { inside in hoveredTab = inside ? t : (hoveredTab == t ? nil : hoveredTab) }
                 }
                 Spacer()
+                UpdateReady(updates: updates).padding(.bottom, 16)
             }
-            .padding(.top, 16).padding(.horizontal, 12)   // under the title bar, level with the Ship's Log opposite
-            .frame(width: 176)
+            .padding(.top, 18).padding(.horizontal, 14)   // under the title bar, level with the Ship's Log opposite
+            .frame(width: 184)
             .background(Ink.sidebarFill)
             Rectangle().fill(Ink.hairline).frame(width: 1).ignoresSafeArea(.container, edges: .top)
             ZStack {
@@ -1536,9 +2524,9 @@ struct WindowRoot: View {
                     ZStack {
                         SeaSpriteView(mode: .chart, model: model, paused: tab != .sea || !model.windowVisible, hidden: tab != .sea)
                             .ignoresSafeArea(.container, edges: .top)
-                        HatchAnchored(model: model, index: 1)
+                        HatchAnchored(model: model, mode: .chart)
                             .ignoresSafeArea(.container, edges: .top)
-                        VStack { Spacer(); UndoToast(model: model, shortcutEnabled: tab == .sea).padding(.bottom, 12) }
+                        VStack { Spacer(); UndoToast(model: model, shortcutEnabled: tab == .sea).padding(.horizontal, 16).padding(.bottom, 18) }
                     }
                     .animation(.spring(response: 0.3), value: model.lastGone?.thing.id)
                     Rectangle().fill(Ink.hairline).frame(width: 1).ignoresSafeArea(.container, edges: .top)
@@ -1553,7 +2541,7 @@ struct WindowRoot: View {
                 case .tides: TideTable(model: model) { model.windowTab = .sea }
                 case .settled: RecentlySettled(model: model)
                 case .connections: ConnectionsPane(services: services)
-                case .settings: SettingsPane(model: model)
+                case .settings: SettingsPane(model: model, updates: updates)
                 }
             }
         }
@@ -1561,7 +2549,7 @@ struct WindowRoot: View {
         .modifier(HintLayer())
         .preferredColorScheme(.dark)
         .frame(minWidth: 860, idealWidth: 1060, minHeight: 560, idealHeight: 680)
-        .onChange(of: model.windowTab) { if model.windowTab != .sea && model.captureOpen { model.captureOpen = false } }
+        .onChange(of: model.windowTab) { if model.windowTab != .sea { model.closeCapture(in: .chart) } }
     }
 }
 
@@ -1569,8 +2557,13 @@ struct WindowRoot: View {
 struct DiveSpec: View {
     @ObservedObject var model: SeaModel
     @State private var titleDraft = ""
+    /// The description as typed (spaces and all); the model keeps the cleaned line.
+    @State private var descriptionDraft = ""
+    @State private var descriptionID: UUID?
+    @FocusState private var descriptionFocused: Bool
     @State private var titleID: UUID?
     @FocusState private var titleFocused: Bool
+    @State private var inspectedBand: (text: String, color: Color)? = nil
 
     var body: some View {
         if let t = model.selected {
@@ -1596,7 +2589,7 @@ struct DiveSpec: View {
                         .buttonStyle(.plain)
                         .help("Clear active Sonar filter")
                     }
-                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .padding(.horizontal, 14).padding(.vertical, 9)
                     .background(Ink.inset)
                     Rectangle().fill(Ink.hairline).frame(height: 1)
                 }
@@ -1609,10 +2602,10 @@ struct DiveSpec: View {
 
     private var bridgeOverview: some View {
         let now = Date()
-        let upItems = model.things.filter { Sea.isUp($0, now: now) }
-        let stillCount = model.things.filter { !Sea.isUp($0, now: now) && Sea.isStill($0, now: now) }.count
+        let upItems = model.things.filter { Sea.isUp($0, meta: model.deadlineMeta(for: $0), now: now) }
+        let stillCount = model.things.filter { let m = model.deadlineMeta(for: $0); return !Sea.isUp($0, meta: m, now: now) && Sea.isStill($0, meta: m, now: now) }.count
         let risingCount = model.things.count - upItems.count - stillCount
-        let stormCount = upItems.filter { (Sea.storm($0, now: now) ?? 0) > 0.35 }.count
+        let stormCount = upItems.filter { (Sea.storm($0, meta: model.deadlineMeta(for: $0), now: now) ?? 0) > 0.35 }.count
         return VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("SHIP’S LOG")
@@ -1630,13 +2623,13 @@ struct DiveSpec: View {
                 logRow(dot: Ink.teal, label: "Rising water", count: risingCount, detail: nil)
                     .hint("Coming back up within three months.")
                 logRow(dot: Color(red: 0.44, green: 0.56, blue: 0.92), label: "Still Deep", count: stillCount, detail: nil)
-                    .hint("No clock. It waits until you fetch it.")
+                    .hint("The deep abyss, stays still till you fetch it.")
             }
-            .padding(10)
+            .padding(12)
             .background(Ink.card, in: RoundedRectangle(cornerRadius: 9))
             .overlay(RoundedRectangle(cornerRadius: 9).stroke(Ink.hairline))
 
-            Button { model.openCapture() } label: {
+            Button { model.openCapture(.chart) } label: {
                 Label("Drop something in", systemImage: "plus")
                     .frame(maxWidth: .infinity)
             }
@@ -1656,6 +2649,7 @@ struct DiveSpec: View {
                         let q = model.sonarQuery.trimmingCharacters(in: .whitespaces)
                         let hits = model.things.filter {
                             $0.title.localizedCaseInsensitiveContains(q) || $0.notes.localizedCaseInsensitiveContains(q)
+                                || model.description($0.id).localizedCaseInsensitiveContains(q)
                         }.count
                         Text("\(hits) locked")
                             .font(Ink.mono(9.5, .medium))
@@ -1670,6 +2664,7 @@ struct DiveSpec: View {
                         TextField("Locate in sea…", text: $model.sonarQuery)
                             .onSubmit { model.triggerSonarPing() }   // Return pings, same as the button
                             .textFieldStyle(.plain)
+                            .tint(Ink.brass)
                             .font(Ink.rounded(12, .medium))
                             .foregroundStyle(Ink.ivory)
                         if !model.sonarQuery.isEmpty {
@@ -1704,12 +2699,12 @@ struct DiveSpec: View {
 
             Spacer()
 
-            Text("Click any buoy or creature to inspect.\nDrag a deep item onto the submarine to haul it up.\nDrag a task to the sky and hold to settle.")
+            Text("Click any buoy or creature to inspect.\nDrag a deep item onto the submarine to haul it up.\nLift a task over another and let go to stack them.\nDrag a task to the sky and hold to settle.")
                 .font(Ink.rounded(11, .regular))
                 .foregroundStyle(Ink.dim.opacity(0.75))
                 .lineSpacing(3)
         }
-        .padding(16)
+        .padding(18)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
@@ -1741,6 +2736,17 @@ struct DiveSpec: View {
                 set: { value in model.updateDebounced(t.id) { $0[keyPath: key] = value } })
     }
 
+    private func descriptionBinding(_ t: Thing) -> Binding<String> {
+        Binding(
+            get: { descriptionID == t.id ? descriptionDraft : model.description(t.id) },
+            set: { newValue in
+                descriptionID = t.id
+                descriptionDraft = newValue.replacingOccurrences(of: "\n", with: " ")
+                model.setDescriptionDebounced(t.id, descriptionDraft)
+            }
+        )
+    }
+
     private func titleBinding(_ t: Thing) -> Binding<String> {
         Binding(
             get: { titleID == t.id ? titleDraft : t.title },
@@ -1767,67 +2773,83 @@ struct DiveSpec: View {
         }
     }
 
-    private func sinkDisabledReason(_ t: Thing) -> String {
+    private func sinkDisabledReason(_ t: Thing, meta: DeadlineMeta?) -> String {
         guard let due = t.due else { return "" }
+        if Sea.hasTime(t, meta: meta) {
+            return due <= .now ? "Overdue, stays on the surface" : "Due now, stays on the surface"
+        }
         let calDays = Sea.calendarDays(from: .now, to: due)
         return calDays < 0 ? "Overdue, stays on the surface" : "Due today, stays on the surface"
     }
 
     /// What the state in the status strip means, and what clicking it does.
-    private func stateExplanation(_ t: Thing, up: Bool, canSink: Bool) -> String {
+    private func stateExplanation(_ t: Thing, meta: DeadlineMeta?, up: Bool, canSink: Bool) -> String {
         if up {
             if !canSink { return "It's due, so it stays up." }
             return t.due != nil ? "On the surface. Sink it until it's nearly due." : "On the surface. Sink it to come back later."
         }
         if Sea.isFloater(t) { return "A curious creature. It wanders up, but it's shy. Float brings it up." }
         if Sea.isTimeless(t) { return "No clock down here. Float brings it up." }
-        return "Surfaces \(Say.span(Sea.daysUntilUp(t))). Float brings it up now."
+        return "Surfaces \(Say.span(Sea.daysUntilUp(t, meta: meta))). Float brings it up now."
     }
 
-    private func statusLine(_ t: Thing, up: Bool) -> String {
+    private func statusLine(_ t: Thing, meta: DeadlineMeta?, up: Bool) -> String {
         if up {
-            if let due = t.due { return "On the surface · \(Say.due(due))" }
+            if let due = t.due { return "Surface · \(Say.due(due, hasTime: Sea.hasTime(t, meta: meta)))" }
             return "On the surface"
         }
         if Sea.isFloater(t) { return "Floater · no clock" }
         if Sea.isTimeless(t) { return "Still Deep · no clock" }
-        let days = Sea.daysUntilUp(t)
+        let days = Sea.daysUntilUp(t, meta: meta)
         return "Back \(Say.span(days)) · \(Sea.zone(days: days).rawValue)"
     }
 
-    private func buoyancyReadout(_ t: Thing, up: Bool) -> String {
+    private func buoyancyReadout(_ t: Thing, meta: DeadlineMeta?, up: Bool) -> String {
         if up { return "Surface" }
         if t.due != nil {
             let level = Say.buoyancyLevel(t.buoyancy)
-            guard t.earlyDays == nil else { return level }
-            let lead = Sea.leadDays(t)
-            return lead == 0 ? "\(level) · on the day" : "\(level) · \(lead)d lead"
+            guard t.earlyDays == nil && meta?.leadMinutes == nil else { return level }
+            let hasTime = Sea.hasTime(t, meta: meta)
+            let mins = Sea.leadMinutes(t, meta: meta)
+            if mins == 0 { return hasTime ? "\(level) · at deadline" : "\(level) · on the day" }
+            return "\(level) · \(Say.lead(mins, hasTime: hasTime)) lead"
         }
         return Say.buoyancyZone(t.buoyancy, kind: t.kind)
     }
 
     private func spec(_ t: Thing) -> some View {
-        let up = Sea.isUp(t)
-        let canSink = Sea.canSink(t)
-        let positionAction: (() -> Void)? = !up
-            ? { model.update(t.id) { Sea.surface(&$0) } }
-            : (canSink ? { model.update(t.id) { Sea.letSink(&$0) } } : nil)
+        let meta = model.deadlineMeta(for: t)
+        let up = Sea.isUp(t, meta: meta)
+        let canSink = Sea.canSink(t, meta: meta)
+        let canMove = !up || canSink
         return GeometryReader { geo in
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(alignment: .top, spacing: 10) {
-                        Emblem(thing: t).frame(width: 34, height: 34)
+                        Emblem(thing: t, meta: meta).frame(width: 34, height: 34)
                         VStack(alignment: .leading, spacing: 5) {
                             TextField("Title", text: titleBinding(t), axis: .vertical)
                                 .lineLimit(1...3)
                                 .textFieldStyle(.plain)
                                 .font(.system(size: 16, weight: .semibold))
                                 .foregroundStyle(Ink.ivory)
+                                .tint(Ink.brass)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .focused($titleFocused)
                                 .onSubmit { commitTitle(for: t) }
-                            KindRocker(kind: binding(t, \.kind), explain: true)
+                            TextField("Add a description", text: descriptionBinding(t), axis: .vertical)
+                                .lineLimit(1...3)
+                                .textFieldStyle(.plain)
+                                .font(Ink.rounded(12.5, .regular))
+                                .foregroundStyle(Ink.ivory.opacity(0.82))
+                                .tint(Ink.brass)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .focused($descriptionFocused)
+                                .onSubmit { descriptionFocused = false; model.flushPendingWrites() }
+                                .hint("One line under the title, shown when you click it in the sea.")
+                            RailKindSwitch(kind: binding(t, \.kind))
                         }
                     }
                     if let source = t.source, !source.isEmpty {
@@ -1845,100 +2867,279 @@ struct DiveSpec: View {
                                 .fill(up ? Ink.brass : Ink.teal)
                                 .frame(width: 7, height: 7)
                                 .shadow(color: (up ? Ink.brass : Ink.teal).opacity(0.6), radius: 3)
-                            Text(statusLine(t, up: up))
+                            Text(statusLine(t, meta: meta, up: up))
                                 .font(Ink.rounded(12, .medium))
                                 .foregroundStyle(Ink.ivory)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.85)
                             Spacer(minLength: 4)
-                            if positionAction != nil {
+                            if canMove {
                                 Text(up ? "Sink" : "Float")
                                     .font(Ink.rounded(10.5, .semibold))
                                     .foregroundStyle(up ? Ink.teal : Ink.brass)
                             }
                         }
-                        .padding(.horizontal, 10).padding(.vertical, 8)
+                        .padding(.horizontal, 12).padding(.vertical, 9)
                         .background(Ink.card, in: RoundedRectangle(cornerRadius: 8))
                         .overlay(RoundedRectangle(cornerRadius: 8).stroke(Ink.hairline))
-                        if let action = positionAction {
-                            Button(action: action) { strip }
+                        if canMove {
+                            Button { model.setSurfaced(!up, for: t.id) } label: { strip }
                                 .buttonStyle(.plain)
-                                .hint(stateExplanation(t, up: up, canSink: canSink))
+                                .hint(stateExplanation(t, meta: meta, up: up, canSink: canSink))
                         } else {
-                            strip.hint(stateExplanation(t, up: up, canSink: canSink))
+                            strip.hint(stateExplanation(t, meta: meta, up: up, canSink: canSink))
                         }
                         if up && !canSink {
-                            Text(sinkDisabledReason(t))
+                            Text(sinkDisabledReason(t, meta: meta))
                                 .font(Ink.rounded(11, .regular))
                                 .foregroundStyle(Ink.dim)
                                 .padding(.leading, 2)
                         }
                     }
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack {
+                        HStack(spacing: 6) {
                             Text("Buoyancy").font(Ink.rounded(11, .semibold)).foregroundStyle(Ink.dim)
-                            Spacer()
-                            Text(buoyancyReadout(t, up: up)).font(Ink.rounded(11, .semibold)).foregroundStyle(up ? Ink.brass : Sea.isFloater(t) ? Ink.bloom : Ink.teal)
+                            Spacer(minLength: 4)
+                            let bandLabel = inspectedBand?.text ?? buoyancyReadout(t, meta: meta, up: up)
+                            let bandColor = inspectedBand?.color ?? (up ? Ink.brass : Sea.isFloater(t) ? Ink.bloom
+                                : Sea.isStill(t, meta: meta) ? BuoyancyFader.stillTextTint : Ink.teal)
+                            Text(bandLabel)
+                                .font(Ink.rounded(11, .semibold))
+                                .foregroundStyle(bandColor)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.84)
                         }
                         .contentShape(Rectangle())
                         .hint("How much it matters. More buoyant things come back sooner.")
                         BuoyancyFader(buoyancy: Binding(get: { model.things.first { $0.id == t.id }?.buoyancy ?? t.buoyancy },
-                                                        set: { v in model.updateDebounced(t.id) { $0.buoyancy = v; if $0.due == nil && !$0.pinned { $0.sunkAt = .now } } }),
-                                      surfaced: Binding(get: { Sea.isUp(model.things.first { $0.id == t.id } ?? t) },
-                                                        set: { v in model.updateDebounced(t.id) { v ? Sea.surface(&$0) : Sea.letSink(&$0) } }),
-                                      width: 248,
+                                                        set: { v in model.updateFader(t.id) { $0.buoyancy = v; if $0.due == nil && !$0.pinned { $0.sunkAt = .now } } }),
+                                      surfaced: Binding(get: {
+                                                            let latest = model.things.first { $0.id == t.id } ?? t
+                                                            return Sea.isUp(latest, meta: model.deadlineMeta(for: latest))
+                                                        },
+                                                        set: { v in model.setSurfaced(v, for: t.id) }),
+                                      width: nil,
                                       allowSink: canSink,
                                       hasDeadline: t.due != nil,
-                                      showFloater: t.kind == .idea)
+                                      deadline: t.due,
+                                      hasTime: Sea.hasTime(t, meta: meta),
+                                      created: t.created,
+                                      manualLead: t.earlyDays != nil || meta?.leadMinutes != nil,
+                                      showFloater: t.kind == .idea,
+                                      onInspect: { text, color in
+                                          inspectedBand = text.map { ($0, color ?? Ink.teal) }
+                                      },
+                                      onPlacementEnded: { model.finishBuoyancyEdit(t.id, wasUp: $0) })
+                        .padding(.top, 12)   // room for the short label riding above the track
                     }
-                    deadlineRow(t)
+                    if t.kind == .task {
+                        if let stack = model.buoyStacks.first(where: { $0.members.contains(t.id) }),
+                           let drag = model.stackDrag(stack) {
+                            Button("Unstack") { _ = model.peelBuoy(drag) }
+                        } else if up && !model.buoyStacks.contains(where: { $0.members.contains(t.id) }) {
+                            let partners = model.things.filter { other in
+                                Sea.isUp(other, meta: model.deadlineMeta(for: other)) && BuoyStack.compatible(t, other, calendar: .current) &&
+                                !model.buoyStacks.contains(where: { $0.members.contains(other.id) })
+                            }
+                            if !partners.isEmpty {
+                                Menu("Stack on") {
+                                    ForEach(partners) { partner in
+                                        Button(partner.title) { _ = model.linkBuoys(top: t, bottom: partner) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    deadlineRow(t, meta: meta)
                     Rectangle().fill(Ink.hairline).frame(height: 1)
+                    Text("Details").font(Ink.rounded(11, .semibold)).foregroundStyle(Ink.dim)
                     TextEditor(text: debouncedBinding(t, \.notes))
                         .font(.system(size: 12.5)).foregroundStyle(Ink.ivory).scrollContentBackground(.hidden)
-                        .padding(6).background(Ink.inset, in: RoundedRectangle(cornerRadius: 8))
+                        .tint(Ink.brass)
+                        .padding(.horizontal, 6).padding(.vertical, 8)
+                        .background(Ink.inset, in: RoundedRectangle(cornerRadius: 8))
                         .overlay(RoundedRectangle(cornerRadius: 8).stroke(Ink.hairline))
                         .frame(minHeight: 150, maxHeight: .infinity)
-                        .overlay(alignment: .topLeading) { if t.notes.isEmpty { Text("Jot thoughts, links, sketches…").foregroundStyle(Ink.dim).font(.system(size: 12.5)).padding(11).allowsHitTesting(false) } }
+                        .overlay(alignment: .topLeading) {
+                            if t.notes.isEmpty {
+                                // Typed text starts at 11 (6 padding + 5 line-fragment padding); the caret sits on that line, so the
+                                // prompt starts just past it instead of under it.
+                                Text("Jot thoughts, links, sketches…")
+                                    .foregroundStyle(Ink.dim)
+                                    .font(.system(size: 12.5))
+                                    .padding(.leading, 13)
+                                    .padding(.top, 8)
+                                    .allowsHitTesting(false)
+                            }
+                        }
                     HStack(spacing: 8) {
                         if t.kind == .task {
                             Button { model.requestSettle(t.id) } label: { Label("Settle", systemImage: "bird") }.buttonStyle(BevelButtonStyle(tint: Ink.brass))
                                 .hint("Done! A bird carries it away.")
                         } else {
-                            Button { model.update(t.id) { $0.kind = .task; Sea.surface(&$0) } } label: { Label("Make task", systemImage: "arrow.up") }.buttonStyle(BevelButtonStyle(tint: Ink.teal))
+                            Button {
+                                if model.update(t.id, { $0.kind = .task; Sea.surface(&$0) }) {
+                                    SoundEffects.shared.play(.lift)
+                                }
+                            } label: { Label("Make task", systemImage: "arrow.up") }.buttonStyle(BevelButtonStyle(tint: Ink.teal))
                                 .hint("Turn this idea into a task.")
                         }
-                        Button { model.requestDrift(t.id) } label: { Text("Let drift") }.buttonStyle(BevelButtonStyle(tint: Ink.ivory.opacity(0.88)))
-                            .hint("Let it go, unfinished.")
+                        Button { model.requestDrift(t.id) } label: {
+                            Label("Discard", systemImage: "trash")
+                        }
+                        .buttonStyle(QuietActionButtonStyle(tint: Ink.coral))
+                        .hint("Discard unfinished. A shark takes it away.")
                         Spacer()
                     }
                 }
-                .padding(16)
+                .padding(18)
                 .frame(minHeight: geo.size.height, alignment: .top)
             }
         }
         .onAppear { titleID = t.id; titleDraft = t.title }
-        .onChange(of: t.id) { titleID = t.id; titleDraft = t.title }
+        .onChange(of: t.id) { titleID = t.id; titleDraft = t.title; inspectedBand = nil }
+        .onChange(of: t.id) { descriptionID = nil }
+        // Once you leave the field, show what was saved (and anything an agent changed since).
+        .onChange(of: descriptionFocused) { if !descriptionFocused { descriptionID = nil } }
         .onChange(of: t.title) { if !titleFocused && titleID == t.id && titleDraft != t.title { titleDraft = t.title } }
         .onChange(of: titleFocused) { if !titleFocused { commitTitle(for: t) } }
     }
 
-    @ViewBuilder private func deadlineRow(_ t: Thing) -> some View {
+    private static let timedLeadStops: [Int] = [0, 15, 30, 60, 120, 180, 360, 720, 1440, 2880, 4320, 10080, 20160, 43200]
+
+    @ViewBuilder private func deadlineRow(_ t: Thing, meta: DeadlineMeta?) -> some View {
         if let due = t.due {
+            let hasTime = Sea.hasTime(t, meta: meta)
+            let isManual = t.earlyDays != nil || meta?.leadMinutes != nil
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Image(systemName: "calendar").foregroundStyle(Ink.dim)
-                    DatePicker("", selection: Binding(get: { due }, set: { d in model.update(t.id) { $0.due = Sea.deadline(on: d) } }), displayedComponents: .date).labelsHidden()
+                    DatePicker("", selection: Binding(get: { due }, set: { d in
+                        model.updateWithDeadline(t.id) { thing, m in
+                            let timed = Sea.hasTime(thing, meta: m)
+                            let nextDue: Date
+                            if timed, let current = thing.due {
+                                let c = Calendar.current.dateComponents([.hour, .minute], from: current)
+                                nextDue = Sea.deadline(on: d, hour: c.hour ?? 17, minute: c.minute ?? 0)
+                            } else {
+                                nextDue = Sea.deadline(on: d)
+                            }
+                            thing.due = nextDue
+                            if timed {
+                                m = DeadlineMeta(due: nextDue, hasTime: true, leadMinutes: m?.leadMinutes)
+                            } else if let lead = m?.leadMinutes {
+                                m = DeadlineMeta(due: nextDue, hasTime: false, leadMinutes: lead)
+                            } else {
+                                m = nil
+                            }
+                        }
+                    }), displayedComponents: .date).labelsHidden()
                     Spacer()
-                    Button { model.update(t.id) { $0.due = nil; $0.sunkAt = .now } } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain).foregroundStyle(Ink.dim)
+                    Button {
+                        model.updateWithDeadline(t.id) { thing, m in
+                            thing.due = nil; thing.earlyDays = nil; thing.sunkAt = .now; m = nil
+                        }
+                    } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain).foregroundStyle(Ink.dim)
+                }
+                HStack(spacing: 6) {
+                    Image(systemName: "clock").foregroundStyle(hasTime ? Ink.brass : Ink.dim)
+                    if hasTime {
+                        DatePicker("", selection: Binding(get: { due }, set: { picked in
+                            model.updateWithDeadline(t.id) { thing, m in
+                                let c = Calendar.current.dateComponents([.hour, .minute], from: picked)
+                                let base = thing.due ?? due
+                                let nextDue = Sea.deadline(on: base, hour: c.hour ?? 17, minute: c.minute ?? 0)
+                                thing.due = nextDue
+                                m = DeadlineMeta(due: nextDue, hasTime: true, leadMinutes: m?.leadMinutes)
+                            }
+                        }), displayedComponents: .hourAndMinute).labelsHidden()
+                        Spacer()
+                        Button {
+                            model.updateWithDeadline(t.id) { thing, m in
+                                let eod = Sea.deadline(on: thing.due ?? due)
+                                thing.due = eod
+                                m = nil
+                            }
+                        } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain).foregroundStyle(Ink.dim)
+                            .help("Switch back to all-day")
+                    } else {
+                        Text("All day").font(Ink.rounded(11.5, .medium)).foregroundStyle(Ink.dim)
+                        Spacer()
+                        Button("+ Add time") {
+                            model.updateWithDeadline(t.id) { thing, m in
+                                let cal = Calendar.current
+                                let base = thing.due ?? due
+                                let now = Date()
+                                let timed: Date
+                                if cal.isDate(base, inSameDayAs: now) {
+                                    let nextH = cal.component(.hour, from: now) + 1
+                                    if nextH < 24 {
+                                        timed = Sea.deadline(on: base, hour: max(9, nextH), minute: 0, calendar: cal)
+                                    } else if cal.component(.minute, from: now) < 55 {
+                                        timed = Sea.deadline(on: base, hour: 23, minute: 55, calendar: cal)
+                                    } else {
+                                        let tomorrow = cal.date(byAdding: .day, value: 1, to: base) ?? base.addingTimeInterval(86_400)
+                                        timed = Sea.deadline(on: tomorrow, hour: 9, minute: 0, calendar: cal)
+                                    }
+                                } else {
+                                    timed = Sea.deadline(on: base, hour: 17, minute: 0, calendar: cal)
+                                }
+                                thing.due = timed
+                                m = DeadlineMeta(due: timed, hasTime: true, leadMinutes: nil)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .font(Ink.rounded(11, .semibold))
+                        .foregroundStyle(Ink.brass)
+                    }
                 }
                 HStack {
-                    Stepper(value: Binding(get: { Sea.leadDays(t) }, set: { v in model.update(t.id) { $0.earlyDays = v } }), in: 0...60) {
-                        Text(Sea.leadDays(t) == 0 ? "Surface on the day" : "Surface \(Sea.leadDays(t))d early")
-                            .font(Ink.rounded(11.5, .medium))
-                            .foregroundStyle(Ink.ivory)
+                    if hasTime || meta?.leadMinutes != nil {
+                        let currentMins = Sea.leadMinutes(t, meta: meta)
+                        let currentIdx = Self.timedLeadStops.enumerated().min(by: { abs($0.element - currentMins) < abs($1.element - currentMins) })?.offset ?? 0
+                        Stepper(value: Binding(get: { currentIdx }, set: { idx in
+                            let mins = Self.timedLeadStops[min(Self.timedLeadStops.count - 1, max(0, idx))]
+                            model.updateWithDeadline(t.id) { thing, m in
+                                guard let d = thing.due else { return }
+                                let keepTime = Sea.hasTime(thing, meta: m)
+                                if mins >= 1440 && mins % 1440 == 0 {
+                                    thing.earlyDays = mins / 1440
+                                    m = keepTime ? DeadlineMeta(due: d, hasTime: true, leadMinutes: nil) : nil
+                                } else {
+                                    thing.earlyDays = nil
+                                    m = DeadlineMeta(due: d, hasTime: keepTime, leadMinutes: mins)
+                                }
+                            }
+                        }), in: 0...(Self.timedLeadStops.count - 1)) {
+                            Text(currentMins == 0
+                                 ? (hasTime ? "Surface at deadline" : "Surface at EOD")
+                                 : "Surface \(Say.lead(currentMins, hasTime: true)) early")
+                                .font(Ink.rounded(11.5, .medium))
+                                .foregroundStyle(Ink.ivory)
+                        }
+                    } else {
+                        Stepper(value: Binding(get: { Sea.leadDays(t) }, set: { v in
+                            model.updateWithDeadline(t.id) { thing, m in
+                                thing.earlyDays = v
+                                if m?.leadMinutes != nil { m = nil }
+                            }
+                        }), in: 0...60) {
+                            Text(Sea.leadDays(t) == 0 ? "Surface on the day" : "Surface \(Sea.leadDays(t))d early")
+                                .font(Ink.rounded(11.5, .medium))
+                                .foregroundStyle(Ink.ivory)
+                        }
                     }
-                    if t.earlyDays != nil {
-                        Button("Auto") { model.update(t.id) { $0.earlyDays = nil } }.buttonStyle(.plain).font(Ink.rounded(10.5, .semibold)).foregroundStyle(Ink.teal)
+                    if isManual {
+                        Button("Auto") {
+                            model.updateWithDeadline(t.id) { thing, m in
+                                thing.earlyDays = nil
+                                if let d = thing.due, Sea.hasTime(thing, meta: m) {
+                                    m = DeadlineMeta(due: d, hasTime: true, leadMinutes: nil)
+                                } else {
+                                    m = nil
+                                }
+                            }
+                        }.buttonStyle(.plain).font(Ink.rounded(10.5, .semibold)).foregroundStyle(Ink.teal)
                             .hint("Let buoyancy decide again.")
                     } else {
                         Text("Auto").font(Ink.rounded(10.5, .medium)).foregroundStyle(Ink.dim)
@@ -1948,15 +3149,41 @@ struct DiveSpec: View {
                             .hint("Set by buoyancy. Use the arrows to choose.")
                     }
                 }
+                if t.kind == .task && model.showWeatherClouds {
+                    let stack = model.buoyStacks.first(where: { $0.members.contains(t.id) })
+                    let targetIDs = stack?.members ?? [t.id]
+                    let cloudHidden = targetIDs.allSatisfy { model.hiddenClouds.contains($0) }
+                    HStack(spacing: 6) {
+                        Image(systemName: cloudHidden ? "cloud.slash" : "cloud.rain")
+                            .font(.system(size: 11))
+                            .foregroundStyle(cloudHidden ? Ink.dim : Ink.teal)
+                        Text("Weather cloud")
+                            .font(Ink.rounded(11.5, .medium))
+                            .foregroundStyle(Ink.dim)
+                        Spacer()
+                        Button(cloudHidden ? "Show" : "Hide") {
+                            model.setCloudsHidden(!cloudHidden, for: targetIDs)
+                        }
+                        .buttonStyle(.plain)
+                        .font(Ink.rounded(11, .semibold))
+                        .foregroundStyle(cloudHidden ? Ink.teal : Ink.ivory.opacity(0.85))
+                        .padding(.horizontal, 7).padding(.vertical, 2.5)
+                        .background(Ink.card, in: RoundedRectangle(cornerRadius: 5))
+                        .overlay(RoundedRectangle(cornerRadius: 5).stroke(Ink.hairline))
+                    }
+                    .hint("You can also drag or scroll a cloud away in the sea.")
+                }
             }
         } else {
             Button {
                 let target = Calendar.current.date(byAdding: .day, value: 7, to: .now) ?? .now
-                model.update(t.id) { $0.due = Sea.deadline(on: target); $0.pinned = false }
+                model.updateWithDeadline(t.id) { thing, m in
+                    thing.due = Sea.deadline(on: target); thing.pinned = false; m = nil
+                }
             } label: {
                 Label("Add deadline", systemImage: "calendar.badge.plus")
             }.buttonStyle(.plain).foregroundStyle(Ink.dim).font(Ink.rounded(12, .medium))
-            .hint("It surfaces a few days before it's due.")
+            .hint("It surfaces before the deadline.")
         }
     }
 }
@@ -2084,8 +3311,9 @@ struct TideScrubDial: View {
 /// A tiny handcrafted tapered maritime buoy or bioluminescent creature matching the sea artwork for lists and the inspector.
 struct Emblem: View {
     let thing: Thing
+    var meta: DeadlineMeta? = nil
     var body: some View {
-        let up = Sea.isUp(thing)
+        let up = Sea.isUp(thing, meta: meta)
         let species = ThingNode.creatureSpecies(for: thing.id)
         let creatureCol = Color(nsColor: ThingNode.creatureColor(for: thing.id))
         Canvas { ctx, size in
@@ -2203,29 +3431,36 @@ struct TideTable: View {
     let showInSea: () -> Void
     var body: some View {
         let now = Date()
-        let groups = Dictionary(grouping: model.things) { Sea.zone(days: Sea.daysUntilUp($0, now: now)) }
+        let groups = Dictionary(grouping: model.things) { Sea.zone(days: Sea.daysUntilUp($0, meta: model.deadlineMeta(for: $0), now: now)) }
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 ForEach(Zone.allCases, id: \.self) { zone in
                     if let items = groups[zone], !items.isEmpty {
                         let sorted: [Thing] = zone == .surface
                             ? items.sorted {
-                                let u0 = Sea.urgency($0, now: now), u1 = Sea.urgency($1, now: now)
+                                let u0 = Sea.urgency($0, meta: model.deadlineMeta(for: $0), now: now)
+                                let u1 = Sea.urgency($1, meta: model.deadlineMeta(for: $1), now: now)
                                 if u0 != u1 { return u0 > u1 }
                                 return $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
                             }
-                            : items.sorted { Sea.fathom($0, now: now) < Sea.fathom($1, now: now) }
+                            : items.sorted { Sea.fathom($0, meta: model.deadlineMeta(for: $0), now: now) < Sea.fathom($1, meta: model.deadlineMeta(for: $1), now: now) }
                         VStack(alignment: .leading, spacing: 6) {
                             Text(zone.rawValue).font(Ink.rounded(12, .semibold)).foregroundStyle(Ink.dim)
                             ForEach(sorted) { t in
-                                Button { model.selectedID = t.id; showInSea() } label: {
+                                let meta = model.deadlineMeta(for: t)
+                                Button { model.openInWindow(t.id) } label: {
                                     HStack(spacing: 10) {
-                                        Emblem(thing: t).frame(width: 22, height: 22)
-                                        Text(t.title).font(.system(size: 13)).foregroundStyle(Ink.ivory)
+                                        Emblem(thing: t, meta: meta).frame(width: 22, height: 22)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(t.title).font(.system(size: 13)).foregroundStyle(Ink.ivory)
+                                            if !model.description(t.id).isEmpty {
+                                                Text(model.description(t.id)).font(.system(size: 11)).foregroundStyle(Ink.dim).lineLimit(1)
+                                            }
+                                        }
                                         Spacer()
-                                        Text(Say.whereIs(t, now: now)).font(Ink.mono(10.5, .regular)).foregroundStyle(Ink.dim)
+                                        Text(Say.whereIs(t, meta: meta, now: now)).font(Ink.mono(10.5, .regular)).foregroundStyle(Ink.dim)
                                     }
-                                    .padding(.horizontal, 10).padding(.vertical, 6)
+                                    .padding(.horizontal, 14).padding(.vertical, 9)
                                     .background(Ink.card, in: RoundedRectangle(cornerRadius: 8))
                                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(Ink.hairline))
                                 }.buttonStyle(.plain)
@@ -2236,13 +3471,13 @@ struct TideTable: View {
                 if model.things.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("The sea is empty.").foregroundStyle(Ink.dim)
-                        Button { showInSea(); model.openCapture() } label: { Label("Add something", systemImage: "plus") }
+                        Button { showInSea(); model.openCapture(.chart) } label: { Label("Add something", systemImage: "plus") }
                             .buttonStyle(BevelButtonStyle(tint: Ink.brass))
                     }
                 }
             }
             .frame(maxWidth: 720, alignment: .leading)
-            .padding(22)
+            .padding(.horizontal, 28).padding(.vertical, 24)
             .frame(maxWidth: .infinity)   // one centred column, the same on every tab
         }
     }
@@ -2250,8 +3485,11 @@ struct TideTable: View {
 
 struct SettingsPane: View {
     @ObservedObject var model: SeaModel
+    @ObservedObject var updates: SubmarineUpdates
     @ObservedObject private var tips = Tips.shared
+    @ObservedObject private var soundEffects = SoundEffects.shared
     @State private var launchAtLogin = LaunchAtLogin.isEnabled
+    @AppStorage(SeaScene.popupReachKey) private var popupReach: Double = 3
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -2259,6 +3497,27 @@ struct SettingsPane: View {
                     Toggle("Open Submarine when you sign in", isOn: $launchAtLogin)
                         .onChange(of: launchAtLogin) { try? LaunchAtLogin.setEnabled(launchAtLogin) }
                         .disabled(!LaunchAtLogin.isSupported)
+                    Toggle("Sound effects", isOn: $soundEffects.enabled)
+                    Toggle("Show weather clouds", isOn: $model.showWeatherClouds)
+                    Rectangle().fill(Ink.hairline).frame(height: 1)
+                    HStack {
+                        // The same setting as the ruler's knob, as a menu, for the keyboard and VoiceOver. A depth dragged
+                        // between ticks is listed too, so the menu always shows what's set.
+                        let reach = SeaScene.popupReachRange.contains(popupReach) ? popupReach : SeaScene.popupReachDefault
+                        let options = (DepthRuler.ticks.map(\.days) + [reach]).reduce(into: [Double]()) { if !$0.contains($1) { $0.append($1) } }.sorted()
+                        VStack(alignment: .leading, spacing: 2) {
+                            Picker("Menu bar sea shows the next", selection: Binding(get: { reach }, set: { popupReach = $0 })) {
+                                ForEach(options, id: \.self) { Text(DepthRuler.name($0)).tag($0) }
+                            }
+                            .fixedSize()
+                            .tint(Ink.brass)
+                            Text("Or drag the brass knob on the ruler at the water's right edge.")
+                                .font(.system(size: 11)).foregroundStyle(Ink.dim)
+                        }
+                        Spacer()
+                        Button("Reset") { popupReach = SeaScene.popupReachDefault }
+                            .disabled(popupReach == SeaScene.popupReachDefault || !SeaScene.popupReachRange.contains(popupReach))
+                    }
                     Rectangle().fill(Ink.hairline).frame(height: 1)
                     HStack {
                         Text("Sea file")
@@ -2270,6 +3529,30 @@ struct SettingsPane: View {
                     if let problem = model.problem { Text(problem).foregroundStyle(Ink.coral) }
                 }
                 card {
+                    HStack {
+                        Text("Submarine \(updates.version)")
+                        Spacer()
+                        if updates.isConfigured {
+                            Button("Check for Updates…") { updates.check() }
+                                .disabled(!updates.canCheck)
+                        } else {
+                            Link("View releases", destination: SubmarineUpdates.releasePage)
+                        }
+                    }
+                    if let ready = updates.readyVersion {
+                        HStack {
+                            Text("Submarine \(ready) is downloaded and ready.").foregroundStyle(Ink.dim)
+                            Spacer()
+                            Button("Restart to Update") { updates.restartToUpdate() }
+                        }
+                    }
+                    if updates.isConfigured {
+                        Toggle("Check for updates automatically", isOn: Binding(
+                            get: { updates.checksAutomatically }, set: { updates.setChecksAutomatically($0) }
+                        ))
+                    }
+                }
+                card {
                     Text("Getting started").font(Ink.rounded(12, .semibold)).foregroundStyle(Ink.dim)
                     Toggle("Show short tips as I go", isOn: $tips.enabled)
                     HStack {
@@ -2279,16 +3562,16 @@ struct SettingsPane: View {
                 }
             }
             .frame(maxWidth: 720, alignment: .leading)
-            .padding(22)
+            .padding(.horizontal, 28).padding(.vertical, 24)
             .frame(maxWidth: .infinity)   // one centred column, the same on every tab
         }
     }
 
     private func card<C: View>(@ViewBuilder _ content: () -> C) -> some View {
-        VStack(alignment: .leading, spacing: 10) { content() }
+        VStack(alignment: .leading, spacing: 12) { content() }
             .toggleStyle(RowSwitch()).font(.system(size: 12.5)).foregroundStyle(Ink.ivory)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12).background(Ink.card, in: RoundedRectangle(cornerRadius: 10))
+            .padding(16).background(Ink.card, in: RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(Ink.hairline))
     }
 }
@@ -2315,7 +3598,7 @@ enum LaunchAtLogin {
 }
 
 
-// MARK: - Recently settled: everything settled or let drift in the last 30 days
+// MARK: - Recently settled: everything settled or discarded in the last 30 days
 
 struct RecentlySettled: View {
     @ObservedObject var model: SeaModel
@@ -2324,7 +3607,7 @@ struct RecentlySettled: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("Settled and drifted things wait here for 30 days, then they're gone for good.").foregroundStyle(Ink.dim).font(.system(size: 12))
+                    Text("Settled and discarded things wait here for 30 days, then they're gone for good.").foregroundStyle(Ink.dim).font(.system(size: 12))
                     Spacer()
                     if !model.gone.isEmpty {
                         Button("Empty") { confirmEmpty = true }.buttonStyle(.plain).foregroundStyle(Ink.coral).font(Ink.rounded(12, .semibold))
@@ -2336,20 +3619,23 @@ struct RecentlySettled: View {
                         Image(systemName: g.how == .settled ? "bird" : "water.waves").foregroundStyle(g.how == .settled ? Ink.brass : Ink.teal).frame(width: 22)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(g.thing.title).font(.system(size: 13, weight: .medium)).foregroundStyle(Ink.ivory)
-                            Text("\(g.how == .settled ? "Settled" : "Drifted") \(Say.ago(g.at)) · \(deletesIn(g.at))")
+                            if !model.description(g.id).isEmpty {
+                                Text(model.description(g.id)).font(.system(size: 11)).foregroundStyle(Ink.dim).lineLimit(1)
+                            }
+                            Text("\(g.how == .settled ? "Settled" : "Discarded") \(Say.ago(g.at)) · \(deletesIn(g.at))")
                                 .font(Ink.rounded(11, .regular)).monospacedDigit().foregroundStyle(Ink.dim)
                         }
                         Spacer()
                         Button("Restore") { model.restore(g.id) }.buttonStyle(BevelButtonStyle(tint: Ink.teal))
                         Button { model.deleteForever(g.id) } label: { Image(systemName: "trash") }.buttonStyle(.plain).foregroundStyle(Ink.dim).help("Delete forever")
                     }
-                    .padding(.horizontal, 10).padding(.vertical, 7)
+                    .padding(.horizontal, 14).padding(.vertical, 10)
                     .background(Ink.card, in: RoundedRectangle(cornerRadius: 8))
                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(Ink.hairline))
                 }
             }
             .frame(maxWidth: 720, alignment: .leading)
-            .padding(22)
+            .padding(.horizontal, 28).padding(.vertical, 24)
             .frame(maxWidth: .infinity)   // one centred column, the same on every tab
         }
         .confirmationDialog("Delete everything in Recently settled for good?", isPresented: $confirmEmpty) {
@@ -2415,7 +3701,7 @@ struct ConnectionsPane: View {
                 calendar
             }
             .frame(maxWidth: 720, alignment: .leading)
-            .padding(22)
+            .padding(.horizontal, 28).padding(.vertical, 24)
             .frame(maxWidth: .infinity)   // one centred column, the same on every tab
         }
         .onAppear { radio.refresh(runSelfTest: true); services.loadCalendars() }
@@ -2455,7 +3741,7 @@ struct ConnectionsPane: View {
             }.font(Ink.rounded(11, .medium)).foregroundStyle(Ink.dim)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12).background(Ink.card, in: RoundedRectangle(cornerRadius: 10))
+        .padding(16).background(Ink.card, in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Ink.hairline))
     }
 
@@ -2489,7 +3775,7 @@ struct ConnectionsPane: View {
         }
         .toggleStyle(RowSwitch()).font(.system(size: 12.5)).foregroundStyle(Ink.ivory)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12).background(Ink.card, in: RoundedRectangle(cornerRadius: 10))
+        .padding(16).background(Ink.card, in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Ink.hairline))
     }
 
@@ -2506,7 +3792,7 @@ struct ConnectionsPane: View {
                 if !services.calendars.contains(where: { $0.title == "Submarine" }) {
                     Button("Use a new “Submarine” calendar") { services.useNewSubmarineCalendar() }.buttonStyle(.link)
                 }
-                Text("One event on each due date, with an alert when it surfaces. \(services.mirrored) in sync.").font(.system(size: 11.5)).foregroundStyle(Ink.dim)
+                Text("One event on each deadline, with an alert when it surfaces. \(services.mirrored) in sync.").font(.system(size: 11.5)).foregroundStyle(Ink.dim)
                 if !services.hasGoogle {
                     HStack {
                         Text("Use Google Calendar? Add your Google account to your Mac, and its calendars appear here.").font(.system(size: 11.5)).foregroundStyle(Ink.dim)
@@ -2522,7 +3808,7 @@ struct ConnectionsPane: View {
         }
         .toggleStyle(RowSwitch()).font(.system(size: 12.5)).foregroundStyle(Ink.ivory)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12).background(Ink.card, in: RoundedRectangle(cornerRadius: 10))
+        .padding(16).background(Ink.card, in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Ink.hairline))
     }
 

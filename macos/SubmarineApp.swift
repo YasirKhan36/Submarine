@@ -1,8 +1,22 @@
 import AppKit
 import SwiftUI
 
+@MainActor protocol CaptureKeyWindow: AnyObject {
+    var captureKeyHandler: ((NSEvent) -> Bool)? { get set }
+}
+
+private final class SeaWindow: NSWindow, CaptureKeyWindow {
+    var captureKeyHandler: ((NSEvent) -> Bool)?
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, captureKeyHandler?(event) == true { return }
+        super.sendEvent(event)
+    }
+}
+
 /// A borderless panel that can take keyboard focus (for the hatch text box) without activating the app.
-final class PopupPanel: NSPanel {
+final class PopupPanel: NSPanel, CaptureKeyWindow {
+    var captureKeyHandler: ((NSEvent) -> Bool)?
     var onCancel: (() -> Bool)?
     var onKeyDown: ((NSEvent) -> Bool)?
     override var canBecomeKey: Bool { true }
@@ -10,6 +24,10 @@ final class PopupPanel: NSPanel {
     override func cancelOperation(_ sender: Any?) {
         if onCancel?() == true { return }
         super.cancelOperation(sender)
+    }
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, captureKeyHandler?(event) == true { return }
+        super.sendEvent(event)
     }
     override func keyDown(with event: NSEvent) {
         if onKeyDown?(event) == true { return }
@@ -20,10 +38,13 @@ final class PopupPanel: NSPanel {
 @MainActor final class SubmarineApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let model = SeaModel(store: Store(url: Store.defaultURL()))
     private let services = Services()
+    private let updates = SubmarineUpdates()
     private var item: NSStatusItem?
     private var panel: PopupPanel?
     private var window: NSWindow?
     private var outsideClick: Any?
+    private var confirmingTermination = false
+    private var restoringPanelAfterCancel = false
     private var workspaceObservers: [NSObjectProtocol] = []
     private var appObservers: [NSObjectProtocol] = []
 
@@ -33,6 +54,7 @@ final class PopupPanel: NSPanel {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Opened straight from the download? Offer to move into Applications first (it reopens from there).
         if AppMover.offerIfNeeded() { NSApp.terminate(nil); return }
+        updates.start()
         configureMainMenu()
         model.showWelcome = { [weak self] in self?.showWelcome() }
         model.openWindow = { [weak self] in self?.showWindow() }
@@ -86,7 +108,17 @@ final class PopupPanel: NSPanel {
         }
         // Development aid: `-HoldCapture "some text"` opens the popup with the hatch open and that text typed in.
         if let held = UserDefaults.standard.string(forKey: "HoldCapture") {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.showPanel(); self?.model.heldCaptureText = held; self?.model.openCapture() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self else { return }
+                self.model.heldCaptureText = held
+                self.showPanel()
+                if self.panel?.isVisible == true {
+                    self.model.openCapture(.popup)
+                } else {
+                    self.showWindow()
+                    self.model.openCapture(.chart)
+                }
+            }
         }
         let defaults = UserDefaults.standard
         // Development aid: `-OpenPopupOnLaunch YES` opens the popup (with `-ShowTip dive` etc. to preview a tip).
@@ -188,6 +220,47 @@ final class PopupPanel: NSPanel {
         showWindow(); return false
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !confirmingTermination else { return .terminateCancel }
+        let writesSaved = model.flushPendingWrites()
+        let hasDraft = model.hasCaptureInput
+        guard !writesSaved || hasDraft else { return .terminateNow }
+
+        confirmingTermination = true
+        let restorePanelLevel = panel?.isVisible == true ? panel?.level : nil
+        if restorePanelLevel != nil { panel?.level = .normal }
+        defer { confirmingTermination = false }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        if writesSaved {
+            alert.messageText = "Discard the capture draft?"
+            alert.informativeText = "Cancel to return to the hatch."
+        } else {
+            alert.messageText = "Some changes couldn’t be saved."
+            alert.informativeText = model.problem ?? "Try again before quitting."
+            if hasDraft { alert.informativeText += "\n\nQuitting will also discard the capture draft." }
+        }
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Quit Anyway")
+        if alert.runModal() == .alertSecondButtonReturn { return .terminateNow }
+        if let restorePanelLevel, let panel {
+            restoringPanelAfterCancel = true
+            panel.level = restorePanelLevel
+            panel.makeKeyAndOrderFront(nil)
+            DispatchQueue.main.async { [weak self, weak panel] in
+                guard let self else { return }
+                if let panel, panel.isVisible {
+                    panel.level = restorePanelLevel
+                    panel.makeKeyAndOrderFront(nil)
+                }
+                self.restoringPanelAfterCancel = false
+            }
+        } else if model.isCapturing(in: .popup) {
+            panel?.makeKeyAndOrderFront(nil)
+        }
+        return .terminateCancel
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         model.flushPendingWrites()
         removeOutsideClickMonitor()
@@ -210,7 +283,7 @@ final class PopupPanel: NSPanel {
         workspaceObservers.append(ws.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.hidePanel() }
         })
-        appObservers.append(NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+        appObservers.append(NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: nil) { [weak self] _ in
             MainActor.assumeIsolated { self?.hidePanel() }
         })
     }
@@ -263,10 +336,11 @@ final class PopupPanel: NSPanel {
     }
 
     private func hidePanel() {
+        guard !confirmingTermination && !restoringPanelAfterCancel else { return }
         if panel?.isVisible == true { Tips.shared.popupClosed() }
         panel?.orderOut(nil)
         model.popupVisible = false
-        model.captureOpen = false
+        model.closeCapture(in: .popup)
         item?.button?.highlight(false)
         removeOutsideClickMonitor()
     }
@@ -281,13 +355,13 @@ final class PopupPanel: NSPanel {
     }
 
     private func focusSeaView(in panel: NSPanel) {
-        guard !model.captureOpen else { return }
+        guard !model.isCapturing(in: .popup) else { return }
         panel.contentView?.layoutSubtreeIfNeeded()
         if let sea = findSeaView(in: panel.contentView) {
             panel.makeFirstResponder(sea)
         } else {
             DispatchQueue.main.async { [weak self, weak panel] in
-                guard let self, let panel, panel.isVisible, !self.model.captureOpen else { return }
+                guard let self, let panel, panel.isVisible, !self.model.isCapturing(in: .popup) else { return }
                 panel.contentView?.layoutSubtreeIfNeeded()
                 if let sea = self.findSeaView(in: panel.contentView) {
                     panel.makeFirstResponder(sea)
@@ -297,7 +371,7 @@ final class PopupPanel: NSPanel {
     }
 
     private func makePanel() -> PopupPanel {
-        let panel = PopupPanel(contentRect: CGRect(x: 0, y: 0, width: 360, height: 420),
+        let panel = PopupPanel(contentRect: CGRect(origin: .zero, size: SeaScene.popupSize),
                                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.level = .popUpMenu
         panel.isOpaque = false
@@ -305,38 +379,42 @@ final class PopupPanel: NSPanel {
         panel.hasShadow = true
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         panel.hidesOnDeactivate = false
-        panel.onCancel = { [weak self] in self?.model.escapeCapture() ?? false }
+        panel.onCancel = { [weak self] in self?.model.escapeCapture(in: .popup) ?? false }
         panel.onKeyDown = { [weak self] event in
-            guard let self, !self.model.captureOpen else { return false }
+            guard let self, !self.model.isCapturing(in: .popup) else { return false }
             let mods = event.modifierFlags.intersection([.command, .control, .option])
             guard mods.isEmpty, event.charactersIgnoringModifiers?.lowercased() == "n" else { return false }
             self.model.openCapture()
             return true
         }
-        panel.contentView = NSHostingView(rootView: PopupRoot(model: model))
-        NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: panel, queue: .main) { [weak self] _ in
+        panel.contentView = NSHostingView(rootView: PopupRoot(model: model, updates: updates))
+        appObservers.append(NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: panel, queue: nil) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 if (NSEvent.pressedMouseButtons & 1) != 0 && self.isOnStatusButton(NSEvent.mouseLocation) { return }
                 self.hidePanel()
             }
-        }
+        })
         return panel
     }
 
     // MARK: full window
 
     @objc func showWindow() {
+        if model.isCapturing(in: .popup) {
+            model.showSeaTab()
+            model.openCapture(.chart)
+        }
         hidePanel()
         if window == nil {
-            let w = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1060, height: 680),
+            let w = SeaWindow(contentRect: CGRect(x: 0, y: 0, width: 1060, height: 680),
                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
             w.title = "Submarine"
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
             w.isReleasedWhenClosed = false
             w.minSize = NSSize(width: 860, height: 560)
-            w.contentView = NSHostingView(rootView: WindowRoot(model: model, services: services))
+            w.contentView = NSHostingView(rootView: WindowRoot(model: model, services: services, updates: updates))
             if !w.setFrameUsingName("SubmarineWindow") {
                 w.setContentSize(NSSize(width: 1060, height: 680))
                 w.center()
@@ -374,7 +452,7 @@ final class PopupPanel: NSPanel {
         }
         if window?.isVisible != true { showWindow() }
         model.showSeaTab()
-        model.openCapture()
+        model.openCapture(.chart)
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -385,7 +463,7 @@ final class PopupPanel: NSPanel {
         guard (notification.object as? NSWindow) == window else { return }
         model.flushPendingWrites()
         model.windowVisible = false
-        model.captureOpen = false
+        model.closeCapture(in: .chart)
         NSApp.setActivationPolicy(.accessory)
     }
 
@@ -406,6 +484,7 @@ final class PopupPanel: NSPanel {
         let appItem = NSMenuItem(); main.addItem(appItem)
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "Open Submarine", action: #selector(showWindow), keyEquivalent: "o").target = self
+        updates.addMenuItem(to: appMenu)
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit Submarine", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
