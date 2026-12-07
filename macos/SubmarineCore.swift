@@ -1085,12 +1085,27 @@ enum CommandLineTool {
                 var earlyMinutes: Int?
                 if let rawEarly = value("--early") {
                     let clean = rawEarly.lowercased().trimmingCharacters(in: .whitespaces)
-                    if let days = Int(clean) {
-                        thing.earlyDays = max(0, days)
-                    } else if clean.hasSuffix("h"), let hrs = Int(clean.dropLast()) {
-                        earlyMinutes = max(0, hrs * 60)
-                    } else if clean.hasSuffix("m"), let mins = Int(clean.dropLast()) {
-                        earlyMinutes = max(0, mins)
+                    if let days = Int(clean), days >= 0 {
+                        thing.earlyDays = days
+                    } else if clean.hasSuffix("w"), let weeks = Int(clean.dropLast()), weeks >= 0 {
+                        thing.earlyDays = weeks * 7
+                    } else if clean.hasSuffix("d"), let days = Int(clean.dropLast()), days >= 0 {
+                        thing.earlyDays = days
+                    } else if clean.hasSuffix("hrs"), let hrs = Int(clean.dropLast(3)), hrs >= 0 {
+                        earlyMinutes = hrs * 60
+                    } else if clean.hasSuffix("hr"), let hrs = Int(clean.dropLast(2)), hrs >= 0 {
+                        earlyMinutes = hrs * 60
+                    } else if clean.hasSuffix("h"), let hrs = Int(clean.dropLast()), hrs >= 0 {
+                        earlyMinutes = hrs * 60
+                    } else if clean.hasSuffix("mins"), let mins = Int(clean.dropLast(4)), mins >= 0 {
+                        earlyMinutes = mins
+                    } else if clean.hasSuffix("min"), let mins = Int(clean.dropLast(3)), mins >= 0 {
+                        earlyMinutes = mins
+                    } else if clean.hasSuffix("m"), let mins = Int(clean.dropLast()), mins >= 0 {
+                        earlyMinutes = mins
+                    } else {
+                        output("Invalid --early value \"\(rawEarly)\". Use days (e.g. 3, 2d, 1w), hours (2h), or minutes (30m, 90min).")
+                        return 2
                     }
                 }
                 let deadlineMeta: DeadlineMeta? = thing.due.flatMap { due in

@@ -111,12 +111,20 @@ def main(executable, home):
 
     # Optional clock time + sub-day lead time via deadlines.json sidecar (keeps sea.json clean for v1.0.0 writers)
     assert run(executable, home, "--add", "Call dentist due tomorrow 3pm", "--early", "2h").returncode == 0
+    bad_early = run(executable, home, "--add", "Bad early due tomorrow", "--early", "nonsense")
+    assert bad_early.returncode == 2 and "Invalid --early" in bad_early.stdout, bad_early
+    assert run(executable, home, "--add", "Pack bags due in 2w", "--early", "2d").returncode == 0
+    assert run(executable, home, "--add", "Check oven due tomorrow 4pm", "--early", "90min").returncode == 0
     rows = listing(executable, home)
     dentist = rows["Call dentist"]
     dentist_due = local_due_dt(dentist)
     assert dentist["hasTime"] is True and dentist.get("leadMinutes") == 120, dentist
     assert dentist_due.date() == today + timedelta(days=1) and dentist_due.hour == 15 and dentist_due.minute == 0, dentist_due
     assert not dentist["up"], dentist
+    assert rows["Pack bags"].get("earlyDays") == 2, rows["Pack bags"]
+    assert rows["Check oven"].get("leadMinutes") == 90, rows["Check oven"]
+    run(executable, home, "--drift", "Pack bags")
+    run(executable, home, "--drift", "Check oven")
     sea_file = json.loads((home / "sea.json").read_text())
     assert all("hasTime" not in t and "leadMinutes" not in t for t in sea_file["things"]), "deadline metadata must stay in deadlines.json"
     assert (home / "deadlines.json").exists(), "timed deadline must write deadlines.json sidecar"

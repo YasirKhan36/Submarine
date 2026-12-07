@@ -221,12 +221,22 @@ import SpriteKit
         let literalAt = Capture.parse("Meet at 3:30", now: ref, calendar: cal)
         precondition(literalAt.title == "Meet at 3:30" && literalAt.due == nil)
 
-        // Sidecar persistence + reconciliation when an older writer changes Thing.due directly.
+        // Sidecar persistence + reconciliation when an older writer changes Thing.due or Thing.earlyDays directly.
         let store = Store(url: root.appendingPathComponent("sea.json"))
         let savedMeta = DeadlineMeta(due: todayFivePM, hasTime: true, leadMinutes: 60)
         try store.transact(beforeWrite: store.deadlineWrite(savedMeta, for: timed.id)) { $0.add(timed) }
         let loadedDeadlines = try store.readDeadlines()
         precondition(loadedDeadlines[timed.id] == savedMeta)
+        // Simulated v1.0.0 writer setting earlyDays directly must invalidate a conflicting sidecar leadMinutes.
+        try store.transact { $0.update(timed.id) { $0.earlyDays = 3 } }
+        let afterOldLeadEdit = try store.readDeadlines()
+        precondition(afterOldLeadEdit[timed.id] == nil, "v1.0.0 earlyDays edit must invalidate conflicting sidecar leadMinutes")
+        let reloadedTimed = try store.load().first { $0.id == timed.id }!
+        precondition(Sea.leadMinutes(reloadedTimed, meta: afterOldLeadEdit[timed.id]) == 3 * 1440)
+        // Restore timed sidecar (clearing earlyDays) and verify changing due also reconciles it.
+        try store.transact(beforeWrite: store.deadlineWrite(savedMeta, for: timed.id)) { $0.update(timed.id) { $0.earlyDays = nil } }
+        let restoredDeadlines = try store.readDeadlines()
+        precondition(restoredDeadlines[timed.id] == savedMeta)
         let shiftedDue = Sea.deadline(on: cal.date(byAdding: .day, value: 2, to: ref)!, calendar: cal)
         try store.transact { $0.update(timed.id) { $0.due = shiftedDue } }
         let reconciledDeadlines = try store.readDeadlines()

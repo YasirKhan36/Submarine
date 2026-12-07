@@ -15,6 +15,7 @@ struct DeadlineMeta: Codable, Equatable {
 
     func matches(_ thing: Thing) -> Bool {
         guard let thingDue = thing.due else { return false }
+        guard leadMinutes == nil || thing.earlyDays == nil else { return false }
         return abs(thingDue.timeIntervalSince(due)) < 1.5
     }
 }

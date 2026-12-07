@@ -160,6 +160,10 @@ final class MCPServer {
             var descriptionSaved = false
             var preview = target
             var nextMeta: DeadlineMeta? = existingMeta?.matches(target) == true ? existingMeta : nil
+            if let b = a["buoyancy"] as? Double {
+                preview.buoyancy = min(1, max(0, b))
+                if preview.due == nil && !preview.pinned { preview.sunkAt = .now }
+            }
             if let newDue {
                 preview.due = newDue?.date
                 if let resolved = newDue {
@@ -183,6 +187,7 @@ final class MCPServer {
                     nextMeta = nil
                 }
             }
+            let preSinkMeta = nextMeta
             if let up = a["surface_now"] as? Bool {
                 if up { Sea.surface(&preview) } else { Sea.letSink(&preview, meta: &nextMeta) }
             }
@@ -217,7 +222,7 @@ final class MCPServer {
                                 t.earlyDays = max(0, early)
                             }
                             if let up = a["surface_now"] as? Bool {
-                                var m = normalizedMeta
+                                var m = preSinkMeta
                                 up ? Sea.surface(&t) : Sea.letSink(&t, meta: &m)
                             }
                     }) else { throw ToolProblem(message: "That thing is no longer in the sea.") }

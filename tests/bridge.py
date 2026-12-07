@@ -140,6 +140,17 @@ def main(executable, root):
     rows = {r["title"]: r for r in json.loads(cli(executable, env, "--list", "--json").stdout)}
     assert "due" not in rows["Flight check-in"], rows["Flight check-in"]
     call(executable, env, "let_drift", thing="Flight check-in")
+
+    # Regression: MCP tell(surface_now=false) on a surfaced timed task with early_days=1 due in 5h must clear
+    # earlyDays in sea.json so it agrees with the newly lowered sub-day leadMinutes in deadlines.json.
+    call(executable, env, "drop_in", title="Sprint demo", due="in 5 hours", early_days=1)
+    call(executable, env, "tell", thing="Sprint demo", surface_now=False)
+    sea_raw = json.loads((sea / "sea.json").read_text())
+    demo_raw = next(t for t in sea_raw["things"] if t["title"] == "Sprint demo")
+    assert "earlyDays" not in demo_raw and not demo_raw.get("pinned", False), demo_raw
+    rows = {r["title"]: r for r in json.loads(cli(executable, env, "--list", "--json").stdout)}
+    assert not rows["Sprint demo"]["up"] and rows["Sprint demo"].get("hasTime") is True and rows["Sprint demo"].get("leadMinutes", 0) > 0, rows["Sprint demo"]
+    call(executable, env, "let_drift", thing="Sprint demo")
     print("PASS: MCP supports timed deadlines with early_minutes and reconciles clearing back to undated")
     print("PASS: MCP drop_in says 'due tomorrow' and tell(surface_now=false) sinks a deadline-surfaced task")
 
