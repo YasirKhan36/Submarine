@@ -84,7 +84,7 @@ Every item stores what you told Submarine about it (whether it's a task or a cre
 - **Floaters:** Set a creature's buoyancy one step above the Still Deep and it becomes a floater, a curious creature that wanders up as high as two weeks deep to look around. Floaters are shy: come too close and they dash back down. Quick hands can still catch one.
 - **Dragging updates the item:** Drag a buoy or creature deeper or shallower and Submarine updates its buoyancy (or how early it surfaces before a deadline) to match where you dropped it. Drag a creature up through the surface and it becomes a task.
 
-Quiet sound effects are optional and off by default.
+Quiet sound effects are on by default and can be toggled in Settings.
 
 ## Agents and calendar
 

@@ -167,9 +167,13 @@ final class MCPServer {
             if let newDue {
                 preview.due = newDue?.date
                 if let resolved = newDue {
-                    nextMeta = resolved.hasTime
-                        ? DeadlineMeta(due: resolved.date, hasTime: true, leadMinutes: nextMeta?.leadMinutes)
-                        : nil
+                    if resolved.hasTime {
+                        nextMeta = DeadlineMeta(due: resolved.date, hasTime: true, leadMinutes: nextMeta?.leadMinutes)
+                    } else if let lead = nextMeta?.leadMinutes {
+                        nextMeta = DeadlineMeta(due: resolved.date, hasTime: false, leadMinutes: lead)
+                    } else {
+                        nextMeta = nil
+                    }
                 } else {
                     preview.earlyDays = nil
                     preview.sunkAt = .now

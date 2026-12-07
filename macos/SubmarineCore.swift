@@ -286,8 +286,8 @@ enum Sea {
     }
 
     /// Relative urgency on the surface: approaching/overdue deadlines first, then buoyancy.
-    static func urgency(_ thing: Thing, now: Date = .now) -> Double {
-        (storm(thing, now: now) ?? 0) * 2 + thing.buoyancy
+    static func urgency(_ thing: Thing, meta: DeadlineMeta? = nil, now: Date = .now) -> Double {
+        (storm(thing, meta: meta, now: now) ?? 0) * 2 + thing.buoyancy
     }
 
     /// Whether a thing can be sunk below the surface right now.

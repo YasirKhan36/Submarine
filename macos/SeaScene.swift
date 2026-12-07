@@ -935,7 +935,7 @@ final class SeaView: SKView {
             let f = up ? 0 : Sea.fathom(t, meta: meta, now: now)
             result.fathom[t.id] = f
             result.depthNorm[t.id] = CGFloat(min(1, f / 2))
-            if up, let s = Sea.storm(t, now: now) { result.storm[t.id] = s }
+            if up, let s = Sea.storm(t, meta: meta, now: now) { result.storm[t.id] = s }
             result.raining[t.id] = up && Sea.isRaining(t, meta: meta, now: now)
         }
         if !isPreview {
@@ -954,10 +954,15 @@ final class SeaView: SKView {
             result.depthNorm[d.id] = CGFloat(min(1, f / 2))
         }
 
-        var buoys = things.filter { $0.kind == .task && (result.isUp[$0.id] ?? false) }.sorted { Sea.urgency($0, now: now) > Sea.urgency($1, now: now) }
+        let urgencyMeta: (Thing) -> DeadlineMeta? = { $0.id == activeDraft?.id ? draftMeta : self.model.deadlineMeta(for: $0) }
+        var buoys = things.filter { $0.kind == .task && (result.isUp[$0.id] ?? false) }.sorted {
+            Sea.urgency($0, meta: urgencyMeta($0), now: now) > Sea.urgency($1, meta: urgencyMeta($1), now: now)
+        }
         if let d = activeDraft, d.kind == .task, draftUp {
             buoys.append(d)
-            buoys.sort { Sea.urgency($0, now: now) > Sea.urgency($1, now: now) }
+            buoys.sort {
+                Sea.urgency($0, meta: urgencyMeta($0), now: now) > Sea.urgency($1, meta: urgencyMeta($1), now: now)
+            }
         }
         let liveBuoys = Dictionary(buoys.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for stack in model.buoyStacks {
@@ -2829,7 +2834,7 @@ final class SeaView: SKView {
                 if let due = t.due {
                     let maxUntil = Sea.hasTime(t, meta: meta)
                         ? due.timeIntervalSince(realNow) / 86_400
-                        : Calendar.current.startOfDay(for: due).timeIntervalSince(realNow) / 86_400
+                        : Sea.surfaceAnchor(for: due).timeIntervalSince(realNow) / 86_400
                     let maxY = maxUntil > 0.02 ? deepY(fathom: Sea.fathom(days: maxUntil)) : waterY
                     if p.y > maxY {
                         let over = p.y - maxY
@@ -3372,7 +3377,7 @@ final class SeaView: SKView {
         let ghostMaxW = lay.labelMaxW[draft.id] ?? (mode == .popup ? 110 : 150)
         g.apply(draft, up: up, r: r, depthNorm: depthNorm, nightSky: currentMood.isNight,
                 selected: false, expanded: false, maxLabelWidth: ghostMaxW, visibleWidth: usableWidth,
-                storm: up ? Sea.storm(draft, now: now) : nil, raining: up && Sea.isRaining(draft, meta: draftMeta, now: now),
+                storm: up ? Sea.storm(draft, meta: draftMeta, now: now) : nil, raining: up && Sea.isRaining(draft, meta: draftMeta, now: now),
                 sub: subLabel(draft, up: up, now: now), buoyTitle: up ? lay.buoyTitles[draft.id] : nil)
         let slotX = lay.restX[draft.id] ?? ((leftBound + rightBound) / 2)
         g.titleTucked = up && lay.hiddenSurfaceTitles.contains(draft.id)

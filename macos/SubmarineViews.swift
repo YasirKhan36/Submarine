@@ -2579,7 +2579,7 @@ struct DiveSpec: View {
         let upItems = model.things.filter { Sea.isUp($0, meta: model.deadlineMeta(for: $0), now: now) }
         let stillCount = model.things.filter { let m = model.deadlineMeta(for: $0); return !Sea.isUp($0, meta: m, now: now) && Sea.isStill($0, meta: m, now: now) }.count
         let risingCount = model.things.count - upItems.count - stillCount
-        let stormCount = upItems.filter { (Sea.storm($0, now: now) ?? 0) > 0.35 }.count
+        let stormCount = upItems.filter { (Sea.storm($0, meta: model.deadlineMeta(for: $0), now: now) ?? 0) > 0.35 }.count
         return VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("SHIP’S LOG")
@@ -2991,7 +2991,13 @@ struct DiveSpec: View {
                                 nextDue = Sea.deadline(on: d)
                             }
                             thing.due = nextDue
-                            m = timed ? DeadlineMeta(due: nextDue, hasTime: true, leadMinutes: m?.leadMinutes) : nil
+                            if timed {
+                                m = DeadlineMeta(due: nextDue, hasTime: true, leadMinutes: m?.leadMinutes)
+                            } else if let lead = m?.leadMinutes {
+                                m = DeadlineMeta(due: nextDue, hasTime: false, leadMinutes: lead)
+                            } else {
+                                m = nil
+                            }
                         }
                     }), displayedComponents: .date).labelsHidden()
                     Spacer()
@@ -3398,7 +3404,8 @@ struct TideTable: View {
                     if let items = groups[zone], !items.isEmpty {
                         let sorted: [Thing] = zone == .surface
                             ? items.sorted {
-                                let u0 = Sea.urgency($0, now: now), u1 = Sea.urgency($1, now: now)
+                                let u0 = Sea.urgency($0, meta: model.deadlineMeta(for: $0), now: now)
+                                let u1 = Sea.urgency($1, meta: model.deadlineMeta(for: $1), now: now)
                                 if u0 != u1 { return u0 > u1 }
                                 return $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
                             }

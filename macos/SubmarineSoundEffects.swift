@@ -86,7 +86,7 @@ import Foundation
     }
 
     private init() {
-        enabled = defaults.bool(forKey: preferenceKey)
+        enabled = defaults.object(forKey: preferenceKey) as? Bool ?? true
         if enabled { preparePlayers() }
     }
 
