@@ -467,16 +467,23 @@ import SwiftUI
         var copy = current
         var copyMeta = currentMeta
         change(&copy, &copyMeta)
-        let normalizedMeta = copyMeta?.reconciled(with: copy)
-        guard copy != current || normalizedMeta != currentMeta else { return false }
-        let metaChanged = normalizedMeta != currentMeta
+        guard copy != current || copyMeta?.reconciled(with: copy) != currentMeta else { return false }
+        // The change itself is worked out under the lock, from the thing and its sidecar entry as they stand then:
+        // the command line or an agent may have moved the deadline since this window last read them.
+        var normalizedMeta: DeadlineMeta?
+        var metaChanged = false
         var changed = false
-        let beforeWrite: () throws -> Void = metaChanged ? store.deadlineWrite(normalizedMeta, for: id) : {}
-        let saved = apply(beforeWrite: beforeWrite, { file in
+        let saved = apply(beforeWrite: { [store] in
+            if metaChanged { try store.deadlineWrite(normalizedMeta, for: id)() }
+        }, { file in
+            let onDisk: DeadlineMeta?
+            if let all = try? store.loadDeadlinesLocked() { onDisk = all[id] } else { onDisk = deadlines[id] }
             file.update(id) { thing in
                 let previous = thing
-                var ignoredMeta = currentMeta
-                change(&thing, &ignoredMeta)
+                var meta = onDisk?.reconciled(with: thing)
+                change(&thing, &meta)
+                normalizedMeta = meta?.reconciled(with: thing)
+                metaChanged = normalizedMeta != onDisk
                 changed = thing != previous || metaChanged
             }
         }, notify: false)
@@ -3494,9 +3501,17 @@ struct SettingsPane: View {
                     Toggle("Show weather clouds", isOn: $model.showWeatherClouds)
                     Rectangle().fill(Ink.hairline).frame(height: 1)
                     HStack {
+                        // The same setting as the ruler's knob, as a menu, for the keyboard and VoiceOver. A depth dragged
+                        // between ticks is listed too, so the menu always shows what's set.
+                        let reach = SeaScene.popupReachRange.contains(popupReach) ? popupReach : SeaScene.popupReachDefault
+                        let options = (DepthRuler.ticks.map(\.days) + [reach]).reduce(into: [Double]()) { if !$0.contains($1) { $0.append($1) } }.sorted()
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Menu bar sea shows the next \(DepthRuler.name(SeaScene.popupReachRange.contains(popupReach) ? popupReach : SeaScene.popupReachDefault))")
-                            Text("Drag the brass knob on the ruler at the water's right edge to change it.")
+                            Picker("Menu bar sea shows the next", selection: Binding(get: { reach }, set: { popupReach = $0 })) {
+                                ForEach(options, id: \.self) { Text(DepthRuler.name($0)).tag($0) }
+                            }
+                            .fixedSize()
+                            .tint(Ink.brass)
+                            Text("Or drag the brass knob on the ruler at the water's right edge.")
                                 .font(.system(size: 11)).foregroundStyle(Ink.dim)
                         }
                         Spacer()

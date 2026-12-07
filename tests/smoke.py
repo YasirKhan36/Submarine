@@ -47,7 +47,7 @@ def main(executable, home):
     assert len(retry) == 1 and retry["X"]["description"] == "y", retry
     print("PASS: failed description write leaves no task; retry saves exactly one")
 
-    # A failed sea write after the description succeeds leaves an orphan that is pruned; retry saves one item.
+    # A failed sea write after the description is written rolls the description back; retry saves one item.
     sea_failure_home = home / "failed-sea-write"
     sea_failure_home.mkdir()
     sea_path = sea_failure_home / "sea.json"
@@ -56,8 +56,7 @@ def main(executable, home):
     try:
         failed_sea = run(executable, sea_failure_home, "--add", "Y: keep me")
         assert failed_sea.returncode != 0, failed_sea.stdout + failed_sea.stderr
-        assert (sea_failure_home / "descriptions.json").is_file(), "Expected description beforeWrite to run first"
-        assert len(json.loads((sea_failure_home / "descriptions.json").read_text(encoding="utf-8"))) == 1
+        assert not (sea_failure_home / "descriptions.json").exists(), "A refused sea write must roll its description back"
     finally:
         os.chflags(sea_path, 0)
     empty_after_fail = run(executable, sea_failure_home, "--list")
@@ -67,7 +66,7 @@ def main(executable, home):
     assert len(retry_sea) == 1 and retry_sea["Y"]["description"] == "keep me", retry_sea
     pruned_descriptions = json.loads((sea_failure_home / "descriptions.json").read_text(encoding="utf-8"))
     assert list(pruned_descriptions.keys()) == [retry_sea["Y"]["id"]], pruned_descriptions
-    print("PASS: failed sea write prunes orphaned description and retry saves one item")
+    print("PASS: failed sea write rolls back its description and retry saves one item")
 
     parse_home = home / "capture-parse"
     parse_home.mkdir()
@@ -113,6 +112,10 @@ def main(executable, home):
     assert run(executable, home, "--add", "Call dentist due tomorrow 3pm", "--early", "2h").returncode == 0
     bad_early = run(executable, home, "--add", "Bad early due tomorrow", "--early", "nonsense")
     assert bad_early.returncode == 2 and "Invalid --early" in bad_early.stdout, bad_early
+    for huge in ("9223372036854775807", "1317624576693539401w", "153722867280912931h", "3651"):
+        too_far = run(executable, home, "--add", "Overflow due in 2h", "--early", huge)
+        assert too_far.returncode == 2 and "too far ahead" in too_far.stdout, too_far
+    assert "Overflow" not in listing(executable, home), "a refused --early must not save the task"
     assert run(executable, home, "--add", "Pack bags due in 2w", "--early", "2d").returncode == 0
     assert run(executable, home, "--add", "Check oven due tomorrow 4pm", "--early", "90min").returncode == 0
     rows = listing(executable, home)

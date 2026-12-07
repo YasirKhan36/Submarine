@@ -96,7 +96,13 @@ enum Sea {
     static func buoyancy(legacyLift lift: Int) -> Double { [0.12, 0.3, 0.48, 0.67, 0.88][min(5, max(1, lift)) - 1] }
 
     /// How early a dated thing surfaces in whole days: what the person chose, or by default more buoyant = earlier (0 days ... 2 weeks).
-    static func leadDays(_ thing: Thing) -> Int { thing.earlyDays ?? Int((14 * pow(thing.buoyancy, 1.8)).rounded()) }
+    static func leadDays(_ thing: Thing) -> Int {
+        thing.earlyDays.map { min(max(0, $0), maxLeadDays) } ?? Int((14 * pow(thing.buoyancy, 1.8)).rounded())
+    }
+    /// The longest lead accepted or honoured (ten years), so day and minute arithmetic can never overflow,
+    /// whatever an older or hand-edited file holds.
+    static let maxLeadDays = 3650
+    static let maxLeadMinutes = maxLeadDays * 1440
 
     /// Whether a thing has an explicit clock-time deadline via its validated sidecar metadata.
     static func hasTime(_ thing: Thing, meta: DeadlineMeta? = nil) -> Bool {
@@ -122,8 +128,8 @@ enum Sea {
 
     /// How early a dated thing surfaces in minutes (explicit `leadMinutes`, explicit `earlyDays`, or buoyancy default).
     static func leadMinutes(_ thing: Thing, meta: DeadlineMeta? = nil) -> Int {
-        if let active = meta?.reconciled(with: thing), let mins = active.leadMinutes { return max(0, mins) }
-        if let early = thing.earlyDays { return max(0, early) * 1440 }
+        if let active = meta?.reconciled(with: thing), let mins = active.leadMinutes { return min(max(0, mins), maxLeadMinutes) }
+        if thing.earlyDays != nil { return leadDays(thing) * 1440 }
         return autoLeadMinutes(thing, meta: meta)
     }
 
@@ -1038,8 +1044,25 @@ struct Store {
             var file = try loadFile()
             let result = try body(&file)
             file.purge()
-            try beforeWrite()
-            try Self.encoder().encode(file).write(to: url, options: .atomic)
+            // `beforeWrite` updates the sidecars (deadlines, descriptions). If it or the sea write then fails, put them back
+            // as they were, so a refused change never leaves the sidecar describing a deadline the sea doesn't have.
+            // Absent sidecars are removed again; ones that can't be read are left alone (nothing will have changed them).
+            let sidecars: [(URL, Data?)] = [deadlinesURL, descriptionsURL].compactMap { sidecar in
+                var isDirectory: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: sidecar.path, isDirectory: &isDirectory) else { return (sidecar, nil) }
+                guard !isDirectory.boolValue, let data = try? Data(contentsOf: sidecar) else { return nil }
+                return (sidecar, data)
+            }
+            do {
+                try beforeWrite()
+                try Self.encoder().encode(file).write(to: url, options: .atomic)
+            } catch {
+                for (sidecar, previous) in sidecars {
+                    if let previous { try? previous.write(to: sidecar, options: .atomic) }
+                    else { try? FileManager.default.removeItem(at: sidecar) }
+                }
+                throw error
+            }
             return (result, file, FileStamp.of(url))
         }
     }
@@ -1099,28 +1122,19 @@ enum CommandLineTool {
                 var earlyMinutes: Int?
                 if let rawEarly = value("--early") {
                     let clean = rawEarly.lowercased().trimmingCharacters(in: .whitespaces)
-                    if let days = Int(clean), days >= 0 {
-                        thing.earlyDays = days
-                    } else if clean.hasSuffix("w"), let weeks = Int(clean.dropLast()), weeks >= 0 {
-                        thing.earlyDays = weeks * 7
-                    } else if clean.hasSuffix("d"), let days = Int(clean.dropLast()), days >= 0 {
-                        thing.earlyDays = days
-                    } else if clean.hasSuffix("hrs"), let hrs = Int(clean.dropLast(3)), hrs >= 0 {
-                        earlyMinutes = hrs * 60
-                    } else if clean.hasSuffix("hr"), let hrs = Int(clean.dropLast(2)), hrs >= 0 {
-                        earlyMinutes = hrs * 60
-                    } else if clean.hasSuffix("h"), let hrs = Int(clean.dropLast()), hrs >= 0 {
-                        earlyMinutes = hrs * 60
-                    } else if clean.hasSuffix("mins"), let mins = Int(clean.dropLast(4)), mins >= 0 {
-                        earlyMinutes = mins
-                    } else if clean.hasSuffix("min"), let mins = Int(clean.dropLast(3)), mins >= 0 {
-                        earlyMinutes = mins
-                    } else if clean.hasSuffix("m"), let mins = Int(clean.dropLast()), mins >= 0 {
-                        earlyMinutes = mins
-                    } else {
+                    // (suffix, size of one unit, whether the unit is days rather than minutes); longer suffixes first.
+                    let units: [(String, Int, Bool)] = [("w", 7, true), ("d", 1, true), ("hrs", 60, false), ("hr", 60, false), ("h", 60, false),
+                                                        ("mins", 1, false), ("min", 1, false), ("m", 1, false), ("", 1, true)]
+                    guard let (suffix, size, inDays) = units.first(where: { clean.hasSuffix($0.0) }),
+                          let n = Int(clean.dropLast(suffix.count)), n >= 0 else {
                         output("Invalid --early value \"\(rawEarly)\". Use days (e.g. 3, 2d, 1w), hours (2h), or minutes (30m, 90min).")
                         return 2
                     }
+                    guard n <= (inDays ? Sea.maxLeadDays : Sea.maxLeadMinutes) / size else {
+                        output("--early \"\(rawEarly)\" is too far ahead. Use \(Sea.maxLeadDays / 365) years or less.")
+                        return 2
+                    }
+                    if inDays { thing.earlyDays = n * size } else { earlyMinutes = n * size }
                 }
                 let deadlineMeta: DeadlineMeta? = thing.due.flatMap { due in
                     (capture.hasTime || earlyMinutes != nil)

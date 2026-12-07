@@ -7,6 +7,7 @@ import SpriteKit
         defer { try? FileManager.default.removeItem(at: root) }
         try storage(root.appendingPathComponent("storage"))
         try failedDescriptionRetry(root.appendingPathComponent("retry"))
+        try sidecarRollback(root.appendingPathComponent("rollback"))
         try arrivals(root.appendingPathComponent("arrivals"))
         try scene(root.appendingPathComponent("scene"))
         try denseScene(root.appendingPathComponent("dense"))
@@ -16,6 +17,32 @@ import SpriteKit
         try deadlinesAndSubDay(root.appendingPathComponent("deadlines"))
         try rulerDrag(root.appendingPathComponent("ruler"))
         try cloudsAndShark(root.appendingPathComponent("clouds-shark"))
+    }
+
+    /// A sea write that fails must leave the deadline and description sidecars as they were.
+    @MainActor static func sidecarRollback(_ root: URL) throws {
+        let store = Store(url: root.appendingPathComponent("sea.json"))
+        let due = Date(timeIntervalSince1970: (Date().timeIntervalSince1970 + 86_400).rounded())   // whole seconds survive ISO 8601
+        let item = task("Timed", due: due)
+        let meta = DeadlineMeta(due: due, hasTime: true, leadMinutes: 60)
+        try store.transact(beforeWrite: {
+            try store.deadlineWrite(meta, for: item.id)()
+            try store.descriptionWrite("Kept", for: item.id)()
+        }) { $0.add(item) }
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: store.url.path)
+        defer { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: store.url.path) }
+        var failed = false
+        do {
+            try store.transact(beforeWrite: {
+                try store.deadlineWrite(nil, for: item.id)()
+                try store.descriptionWrite("Lost", for: item.id)()
+            }) { file in file.update(item.id) { $0.due = Sea.deadline(on: due) } }
+        } catch { failed = true }
+        precondition(failed, "Writing over an immutable sea file must fail")
+        let keptMeta = try store.readDeadlines()[item.id], keptText = try store.readDescriptions()[item.id]
+        precondition(keptMeta == meta, "A refused sea write must keep the deadline's time and lead")
+        precondition(keptText == "Kept", "A refused sea write must keep the description")
+        print("PASS: a refused sea write leaves the deadline and description sidecars as they were")
     }
 
     @MainActor static func failedDescriptionRetry(_ root: URL) throws {

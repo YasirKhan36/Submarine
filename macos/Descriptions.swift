@@ -48,8 +48,8 @@ extension Store {
         }
     }
 
-    /// The same write for use as a `transact` `beforeWrite`, which already holds the sea lock. A description left
-    /// behind by a failed sea write names no thing and is pruned by the next `readDescriptions`.
+    /// The same write for use as a `transact` `beforeWrite`, which already holds the sea lock. `transact` puts it back
+    /// if the sea write then fails; one left by a crash in between names no thing and is pruned by the next `readDescriptions`.
     func descriptionWrite(_ text: String, for id: UUID) -> () throws -> Void {
         {
             var saved = try loadDescriptions()

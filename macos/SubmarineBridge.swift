@@ -92,10 +92,10 @@ final class MCPServer {
             t.buoyancy = (a["buoyancy"] as? Double).map { min(1, max(0, $0)) } ?? Sea.defaultBuoyancy(kind: t.kind, dated: t.due != nil)
             var leadMinutes: Int? = nil
             if let earlyMins = a["early_minutes"] as? Int {
-                leadMinutes = max(0, earlyMins)
+                leadMinutes = min(Sea.maxLeadMinutes, max(0, earlyMins))
                 t.earlyDays = nil
             } else if let early = a["early_days"] as? Int {
-                t.earlyDays = max(0, early)
+                t.earlyDays = min(Sea.maxLeadDays, max(0, early))
             }
             t.pinned = (a["surface_now"] as? Bool) ?? (t.kind == .task && t.due == nil && a["buoyancy"] == nil)
             if let notes = a["notes"] as? String { t.notes = notes }
@@ -153,88 +153,87 @@ final class MCPServer {
             return lines.joined(separator: "\n")
         case "tell":
             let target = try one(a["thing"])
-            let existingDeadlines = (try? store.readDeadlines()) ?? [:]
-            let existingMeta = existingDeadlines[target.id]
             let newDue: (date: Date, hasTime: Bool)?? = a.keys.contains("due") ? Optional(try due(a["due"])) : nil
             let description = a["description"] as? String
-            var descriptionSaved = false
-            var preview = target
-            var nextMeta: DeadlineMeta? = existingMeta?.reconciled(with: target)
-            if let b = a["buoyancy"] as? Double {
-                preview.buoyancy = min(1, max(0, b))
-                if preview.due == nil && !preview.pinned { preview.sunkAt = .now }
-            }
-            if let newDue {
-                preview.due = newDue?.date
-                if let resolved = newDue {
-                    if resolved.hasTime {
-                        nextMeta = DeadlineMeta(due: resolved.date, hasTime: true, leadMinutes: nextMeta?.leadMinutes)
-                    } else if nextMeta?.hasTime == false, let lead = nextMeta?.leadMinutes {
-                        nextMeta = DeadlineMeta(due: resolved.date, hasTime: false, leadMinutes: lead)
+            // The deadline's metadata is worked out under the sea lock, from the thing and its sidecar entry as they stand
+            // then: another writer may have changed the deadline while this call waited for the lock.
+            var normalizedMeta: DeadlineMeta?
+            var metaChanged = false
+            let updated: Thing = try store.transact(beforeWrite: {
+                if let description {
+                    do {
+                        try store.descriptionWrite(description, for: target.id)()
+                    } catch {
+                        throw ToolProblem(message: "Couldn’t save the description for item \(target.id). The task was unchanged.")
+                    }
+                }
+                if metaChanged {
+                    try store.deadlineWrite(normalizedMeta, for: target.id)()
+                }
+            }) { file in
+                guard let current = file.things.first(where: { $0.id == target.id }) else {
+                    throw ToolProblem(message: "That thing is no longer in the sea.")
+                }
+                let existingMeta = try store.loadDeadlinesLocked()[target.id]
+                var preview = current
+                var nextMeta: DeadlineMeta? = existingMeta?.reconciled(with: current)
+                if let b = a["buoyancy"] as? Double {
+                    preview.buoyancy = min(1, max(0, b))
+                    if preview.due == nil && !preview.pinned { preview.sunkAt = .now }
+                }
+                if let newDue {
+                    preview.due = newDue?.date
+                    if let resolved = newDue {
+                        if resolved.hasTime {
+                            nextMeta = DeadlineMeta(due: resolved.date, hasTime: true, leadMinutes: nextMeta?.leadMinutes)
+                        } else if nextMeta?.hasTime == false, let lead = nextMeta?.leadMinutes {
+                            nextMeta = DeadlineMeta(due: resolved.date, hasTime: false, leadMinutes: lead)
+                        } else {
+                            nextMeta = nil
+                        }
+                    } else {
+                        preview.earlyDays = nil
+                        preview.sunkAt = .now
+                        nextMeta = nil
+                    }
+                }
+                if let earlyMins = a["early_minutes"] as? Int, let d = preview.due {
+                    preview.earlyDays = nil
+                    nextMeta = DeadlineMeta(due: d, hasTime: nextMeta?.hasTime == true, leadMinutes: min(Sea.maxLeadMinutes, max(0, earlyMins)))
+                } else if let early = a["early_days"] as? Int {
+                    preview.earlyDays = min(Sea.maxLeadDays, max(0, early))
+                    if let d = preview.due, nextMeta?.hasTime == true {
+                        nextMeta = DeadlineMeta(due: d, hasTime: true, leadMinutes: nil)
                     } else {
                         nextMeta = nil
                     }
-                } else {
-                    preview.earlyDays = nil
-                    preview.sunkAt = .now
-                    nextMeta = nil
                 }
-            }
-            if let earlyMins = a["early_minutes"] as? Int, let d = preview.due {
-                preview.earlyDays = nil
-                nextMeta = DeadlineMeta(due: d, hasTime: nextMeta?.hasTime == true, leadMinutes: max(0, earlyMins))
-            } else if let early = a["early_days"] as? Int {
-                preview.earlyDays = max(0, early)
-                if let d = preview.due, nextMeta?.hasTime == true {
-                    nextMeta = DeadlineMeta(due: d, hasTime: true, leadMinutes: nil)
-                } else {
-                    nextMeta = nil
+                let preSinkMeta = nextMeta
+                if let up = a["surface_now"] as? Bool {
+                    if up { Sea.surface(&preview) } else { Sea.letSink(&preview, meta: &nextMeta) }
                 }
-            }
-            let preSinkMeta = nextMeta
-            if let up = a["surface_now"] as? Bool {
-                if up { Sea.surface(&preview) } else { Sea.letSink(&preview, meta: &nextMeta) }
-            }
-            let normalizedMeta = nextMeta?.reconciled(with: preview)
-            let metaChanged = normalizedMeta != existingMeta
-            let updated: Thing
-            do {
-                updated = try store.transact(beforeWrite: {
-                    if let description {
-                        do {
-                            try store.descriptionWrite(description, for: target.id)()
-                            descriptionSaved = true
-                        } catch {
-                            throw ToolProblem(message: "Couldn’t save the description for item \(target.id). The task was unchanged.")
+                normalizedMeta = nextMeta?.reconciled(with: preview)
+                metaChanged = normalizedMeta != existingMeta
+                guard let changed = file.update(target.id, { t in
+                        if let title = a["title"] as? String, !title.isEmpty { t.title = title }
+                        if let k = kindArg(a["kind"]) { t.kind = k }
+                        if let b = a["buoyancy"] as? Double { t.buoyancy = min(1, max(0, b)); if t.due == nil && !t.pinned { t.sunkAt = .now } }
+                        if let newDue {
+                            t.due = newDue?.date
+                            if newDue == nil { t.earlyDays = nil; t.sunkAt = .now }
                         }
-                    }
-                    if metaChanged {
-                        try store.deadlineWrite(normalizedMeta, for: target.id)()
-                    }
-                }) { file in
-                    guard let changed = file.update(target.id, { t in
-                            if let title = a["title"] as? String, !title.isEmpty { t.title = title }
-                            if let k = kindArg(a["kind"]) { t.kind = k }
-                            if let b = a["buoyancy"] as? Double { t.buoyancy = min(1, max(0, b)); if t.due == nil && !t.pinned { t.sunkAt = .now } }
-                            if let newDue {
-                                t.due = newDue?.date
-                                if newDue == nil { t.earlyDays = nil; t.sunkAt = .now }
-                            }
-                            if a["early_minutes"] as? Int != nil {
-                                t.earlyDays = nil
-                            } else if let early = a["early_days"] as? Int {
-                                t.earlyDays = max(0, early)
-                            }
-                            if let up = a["surface_now"] as? Bool {
-                                var m = preSinkMeta
-                                up ? Sea.surface(&t) : Sea.letSink(&t, meta: &m)
-                            }
-                    }) else { throw ToolProblem(message: "That thing is no longer in the sea.") }
-                    return changed
-                }.result
-            } catch where descriptionSaved {
-                throw ToolProblem(message: "Saved the description for item \(target.id), but couldn’t save its other changes. Retry by ID.")
-            }
+                        if a["early_minutes"] as? Int != nil {
+                            t.earlyDays = nil
+                        } else if let early = a["early_days"] as? Int {
+                            t.earlyDays = min(Sea.maxLeadDays, max(0, early))
+                        }
+                        if let up = a["surface_now"] as? Bool {
+                            var m = preSinkMeta
+                            up ? Sea.surface(&t) : Sea.letSink(&t, meta: &m)
+                        }
+                }) else { throw ToolProblem(message: "That thing is no longer in the sea.") }
+                return changed
+            }.result
             return "Updated \"\(updated.title)\": \(Say.whereIs(updated, meta: normalizedMeta))."
         case "add_note":
             let target = try one(a["thing"])
