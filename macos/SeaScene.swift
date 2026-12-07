@@ -352,7 +352,7 @@ final class SeaView: SKView {
     private var carries: [(bird: Bird, lead: ThingNode, lower: ThingNode?)] = []
     private var sharks: [Shark] = []
     /// A discard with Reduce Motion on: no shark, just a short fade on the scene clock, so Undo can cancel it.
-    private var quietDrifts: [(node: ThingNode, start: TimeInterval)] = []
+    private var quietDrifts: [(node: ThingNode, start: TimeInterval, alpha: CGFloat, cloudAlpha: CGFloat)] = []
     /// Tests pin this to exercise both discard paths; nil follows the system setting.
     var discardReduceMotion: Bool?
     /// Steel cradles, keyed by the lower buoy. They stand up under a held buoy before it's dropped, and fold away
@@ -2341,7 +2341,7 @@ final class SeaView: SKView {
         forgetFloater(node.id)
         if hoveredID == node.id { hoveredID = nil }
         if discardReduceMotion ?? NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            quietDrifts.append((node, clock))
+            quietDrifts.append((node, clock, node.alpha, node.cloud.alpha))   // from wherever it is (an edge drag dims it)
             return
         }
         node.isHidden = false
@@ -2378,8 +2378,8 @@ final class SeaView: SKView {
                 entry.node.removeFromParent()
                 return true
             }
-            entry.node.alpha = 1 - max(0, p)
-            entry.node.cloud.alpha = min(entry.node.cloud.alpha, 1 - max(0, p))
+            entry.node.alpha = entry.alpha * (1 - max(0, p))
+            entry.node.cloud.alpha = entry.cloudAlpha * (1 - max(0, p))
             return false
         }
     }

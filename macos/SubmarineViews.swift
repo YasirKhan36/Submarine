@@ -1003,8 +1003,11 @@ struct BuoyancyFader: View {
     @State private var hoverX: CGFloat? = nil
     /// Where the pointer is while dragging (it can run past the thumb's clamp); the short label follows it.
     @State private var dragX: CGFloat? = nil
-    /// The band last pointed at. The hint keeps it through its short exit fade instead of flicking back to the general copy.
-    @State private var lastBand: Band? = nil
+    /// Where the pointer last was on the track (and the track's length then). The band is worked out from it on every
+    /// render, so it follows a deadline typed while the pointer rests; it's kept after the pointer leaves, so the hint
+    /// holds its words through its short exit fade instead of flicking back to the general copy.
+    @State private var lastPointer: (x: CGFloat, water: CGFloat)? = nil
+    private var currentBand: Band? { lastPointer.map { band(atX: $0.x, water: $0.water) } }
     /// For a creature with no date, the deep end of the track is two real sections you can aim at: the Still Deep,
     /// then the Floaters, each given its own share of the track. Everything else maps buoyancy straight along it.
     private var sections: Bool { showFloater && !hasDeadline }
@@ -1041,7 +1044,7 @@ struct BuoyancyFader: View {
         let b = buoyancy(atTrack: p)
         if hasDeadline {
             if manualLead {
-                return Band(short: "Manual", name: "Manual lead", detail: "Surfaces at the time you set. Drag past the line to float now.", color: Ink.dim)
+                return Band(short: "Manual", name: "Manual lead", detail: "Surfaces at the time you set.", color: Ink.dim)
             }
             if hasTime, let due = deadline {
                 var sample = Thing(title: "")
@@ -1062,9 +1065,9 @@ struct BuoyancyFader: View {
         }
         if b <= Sea.thermoclineBuoyancy {
             if showFloater && b > Sea.floaterBuoyancy {
-                return Band(short: "Float", name: "Floater", detail: "No clock — wanders up now and then for a look.", color: Ink.bloom)
+                return Band(short: "Float", name: "Floater", detail: "A curious drifter, wanders up for a look.", color: Ink.bloom)
             }
-            return Band(short: "Still", name: "Still Deep", detail: "No clock — waits down here until you fetch it.", color: Self.stillTextTint)
+            return Band(short: "Still", name: "Still Deep", detail: "The deep abyss, stays still till you fetch it.", color: Self.stillTextTint)
         }
         let days = min(Sea.thermoclineDays - 0.01, Sea.riseDays(buoyancy: b))
         return Band(short: Say.gauge(days), name: Sea.zone(days: days).rawValue,
@@ -1153,7 +1156,7 @@ struct BuoyancyFader: View {
                     .offset(x: water + 3)
 
                 // Subtle inspection tick along the water track while hovering
-                if !isDragging, let hx = hoverX, hx <= water + 1, allowSink {
+                if !isDragging, let hx = hoverX, hx <= water + 3, allowSink {
                     let clampedX = min(max(4, hx), water - 4)
                     RoundedRectangle(cornerRadius: 0.5)
                         .fill(Ink.ivory.opacity(0.52))
@@ -1196,17 +1199,17 @@ struct BuoyancyFader: View {
 
                 // The pointer's spot in plain words (2d, 3w, Float, Still, Now), riding just above the track with the
                 // hover hairline, or with the thumb while dragging. Plain ivory text: no pill, no colour; the hint below names the band.
-                if let px = (isDragging ? dragX : hoverX), let label = lastBand?.short {
-                    let labelW: CGFloat = 44
-                    let along = isDragging ? x : (px <= water + 1 && allowSink ? min(max(4, px), water - 4) : pocketCenter)
+                if let px = (isDragging ? dragX : hoverX), let label = currentBand?.short {
+                    // Same surface threshold as the band itself, so the words and their place never disagree.
+                    let along = isDragging ? x : (allowSink && px <= water + 3 ? min(max(4, px), water - 4) : pocketCenter)
                     Text(label)
                         .font(Ink.rounded(10, .semibold))
                         .monospacedDigit()
                         .foregroundStyle(Ink.ivory)
                         .lineLimit(1)
                         .fixedSize()
-                        .frame(width: labelW)
-                        .offset(x: min(max(0, along - labelW / 2), w - labelW), y: -13)
+                        .frame(width: 0)   // centred on the hairline or thumb; a few points may overhang the track's ends
+                        .offset(x: along, y: -13)
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                 }
@@ -1221,7 +1224,7 @@ struct BuoyancyFader: View {
                     hoverX = loc.x
                     if !isDragging {
                         let info = band(atX: loc.x, water: water)
-                        lastBand = info
+                        lastPointer = (loc.x, water)
                         onInspect?(info.readout, info.color)
                     }
                 case .ended:
@@ -1234,7 +1237,7 @@ struct BuoyancyFader: View {
                     .onChanged { v in
                         isDragging = true
                         let info = band(atX: v.location.x, water: water)
-                        lastBand = info
+                        lastPointer = (v.location.x, water)
                         dragX = v.location.x
                         onInspect?(info.readout, info.color)
                         let prevUp = dragOnSurface ?? surfaced
@@ -1283,7 +1286,7 @@ struct BuoyancyFader: View {
                         dragBand = nil
                         if let hx = hoverX {
                             let info = band(atX: hx, water: water)
-                            lastBand = info
+                            lastPointer = (hx, water)
                             onInspect?(info.readout, info.color)
                         } else {
                             onInspect?(nil, nil)
@@ -1301,7 +1304,7 @@ struct BuoyancyFader: View {
         }
         .frame(width: width, height: 22)
         .frame(maxWidth: width == nil ? .infinity : nil)
-        .hint(lastBand?.detail ?? hintCopy, title: lastBand?.name, titleColor: lastBand?.color,
+        .hint(currentBand?.detail ?? hintCopy, title: currentBand?.name, titleColor: currentBand?.color,
               suppressed: isDragging, aboveClearance: hintAboveClearance)
     }
 }
@@ -2613,7 +2616,7 @@ struct DiveSpec: View {
                 logRow(dot: Ink.teal, label: "Rising water", count: risingCount, detail: nil)
                     .hint("Coming back up within three months.")
                 logRow(dot: Color(red: 0.44, green: 0.56, blue: 0.92), label: "Still Deep", count: stillCount, detail: nil)
-                    .hint("No clock. It waits until you fetch it.")
+                    .hint("The deep abyss, stays still till you fetch it.")
             }
             .padding(12)
             .background(Ink.card, in: RoundedRectangle(cornerRadius: 9))

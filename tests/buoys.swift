@@ -919,12 +919,15 @@ import SpriteKit
         for quiet in [false, true] {
             ocean.discardReduceMotion = quiet
             func copies() -> Int { descendants(ocean).compactMap { $0 as? ThingNode }.filter { $0.id == extra.id }.count }
+            // Let an earlier Undo's re-arrival finish, so the fade below is of a buoy you can actually see.
+            for _ in 0..<120 where live(extra.id).map({ $0.isHidden || $0.alpha < 1 }) ?? true { advance(1) }
+            precondition(live(extra.id).map { !$0.isHidden && $0.alpha == 1 } == true, "The buoy must be visible before it is discarded")
             model.requestDrift(extra.id)
             advance(2)   // consumes pendingDrift
             precondition(!model.things.contains { $0.id == extra.id } && model.gone.first?.id == extra.id && model.gone.first?.how == .drifted)
             advance(quiet ? 6 : 12)   // mid-approach / mid-fade
             precondition(sharks().count == (quiet ? 0 : 1), quiet ? "Reduce Motion discard must not launch a shark" : "Discard must launch a shark toward the discarded item")
-            if quiet { precondition(copies() == 1 && live(extra.id)!.alpha < 1 && live(extra.id)!.alpha > 0, "Reduce Motion discard must fade on the scene clock") }
+            if quiet { precondition(copies() == 1 && !live(extra.id)!.isHidden && live(extra.id)!.alpha < 1 && live(extra.id)!.alpha > 0, "Reduce Motion discard must fade on the scene clock") }
             model.undo()
             advance(8)
             precondition(model.things.contains { $0.id == extra.id } && model.gone.isEmpty, "Undo mid-animation must restore the discarded item")
