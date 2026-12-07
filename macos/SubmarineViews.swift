@@ -503,8 +503,14 @@ import SwiftUI
     func undo() {
         guard let last = lastGone else { return }
         if let stack = last.stack {
-            if changeStack({ try store.undoBuoyStack(stack) }) {
+            let saved = changeStack {
+                try store.undoBuoyStack(stack)
+                for id in stack.stack.members { arrivals[id] = Arrival(external: false) }
+            }
+            if saved {
                 lastGone = nil
+                clearGone?.cancel()
+                clearGone = nil
                 SoundEffects.shared.play(.restore)
             }
         } else {
@@ -728,7 +734,7 @@ struct RailKindSwitch: View {
                 .buttonStyle(.plain)
             }
         }
-        .help("Tasks are things to do. Creatures are ideas. Tab switches.")
+        .help("Tasks are things to do. Creatures are ideas.")
     }
 }
 
@@ -1074,6 +1080,7 @@ struct CapturePanel: View {
     @State private var calendarMonth = Date()
     @State private var dateText = ""
     @State private var dateBad = false
+    @State private var showQuickPicks = false
     private enum Field { case title, description, date }
     @FocusState private var focusedField: Field?
     private var dateFocused: Bool { focusedField == .date }
@@ -1237,6 +1244,13 @@ struct CapturePanel: View {
             draftStamp = .now
             publish()
         }
+        .onChange(of: focusedField) { _, field in
+            if field == .date {
+                showQuickPicks = true
+            } else if field != nil {
+                showQuickPicks = false
+            }
+        }
         .onChange(of: text) { parseTitle(); publish() }
         .onChange(of: detail) { if detail.count > Store.descriptionLimit { detail = String(detail.prefix(Store.descriptionLimit)) }; publish() }
         .onChange(of: dateText) { publish() }
@@ -1336,10 +1350,12 @@ struct CapturePanel: View {
                             calendarMonth = max(.now, d)
                             dateText = ""
                             dateBad = false
+                            showQuickPicks = false
                             focusedField = .title
                         } else if !trimmed.isEmpty {
                             dateBad = true
                         } else {
+                            showQuickPicks = false
                             focusedField = .title
                         }
                     }
@@ -1352,7 +1368,7 @@ struct CapturePanel: View {
                     .accessibilityLabel("Date not recognized")
             } else if effectiveDue != nil {
                 Button {
-                    setDue(nil); dateText = ""; dateBad = false
+                    setDue(nil); dateText = ""; dateBad = false; showQuickPicks = false
                     withAnimation(.spring(response: 0.24)) { showCalendar = false }
                 } label: { Image(systemName: "xmark").font(.system(size: 8.5, weight: .bold)).frame(width: 14, height: 24).contentShape(Rectangle()) }
                 .buttonStyle(.plain).foregroundStyle(Ink.dim).help("No due date")
@@ -1379,38 +1395,40 @@ struct CapturePanel: View {
             if showCalendar {
                 CaptureCalendar(month: $calendarMonth, selected: effectiveDue) { picked in
                     setDue(Sea.deadline(on: picked))
-                    dateText = ""; dateBad = false
+                    dateText = ""; dateBad = false; showQuickPicks = false
                     withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) { showCalendar = false }
                     focusedField = .title
                 }
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
-            if dateFocused && effectiveDue == nil && !showCalendar {
+            if showQuickPicks && effectiveDue == nil && !showCalendar {
                 HStack(spacing: 4) {
+                    Text("Due").font(Ink.rounded(10.5, .semibold)).foregroundStyle(Ink.dim).lineLimit(1).fixedSize()
                     ForEach([(1, "Tomorrow"), (3, "3 days"), (7, "1 week"), (30, "1 month")], id: \.0) { days, label in
                         chip(label, on: false) {
                             setDue(Calendar.current.date(byAdding: .day, value: days, to: .now).map { Sea.deadline(on: $0) })
-                            dateText = ""; dateBad = false
+                            dateText = ""; dateBad = false; showQuickPicks = false
                             focusedField = .title
                         }
                     }
                 }
-                .transition(.opacity.combined(with: .move(edge: .top)))
+                .transition(.opacity)
             }
             if effectiveDue != nil {
-                HStack(spacing: 4) {
-                    Text("Surfaces").font(Ink.rounded(10.5, .semibold)).foregroundStyle(Ink.dim)
-                    chip("Auto · \(Sea.leadDays({ var t = thing; t.earlyDays = nil; return t }()))d", on: earlyDays == nil, accent: Ink.teal) { earlyDays = nil }
-                    ForEach([(0, "On the day"), (1, "1d"), (3, "3d"), (7, "1w")], id: \.0) { days, label in
-                        chip(label, on: earlyDays == days, accent: Ink.teal) { earlyDays = days }
+                HStack(spacing: 3.5) {
+                    Text("Surface before due").font(Ink.rounded(10, .semibold)).foregroundStyle(Ink.dim).lineLimit(1).fixedSize()
+                    chip("Auto · \(Sea.leadDays({ var t = thing; t.earlyDays = nil; return t }()))d", on: earlyDays == nil, accent: Ink.teal, horizontalPadding: 5.5) { earlyDays = nil }
+                    ForEach([(0, "On day"), (1, "1d"), (3, "3d"), (7, "1w")], id: \.0) { days, label in
+                        chip(label, on: earlyDays == days, accent: Ink.teal, horizontalPadding: 5.5) { earlyDays = days }
                     }
                 }
-                .transition(.opacity.combined(with: .move(edge: .top)))
+                .help("How early it rises to the surface before the due date.")
+                .transition(.opacity)
             }
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
-        .padding(.top, showCalendar || effectiveDue != nil || dateFocused ? 8 : 0)
-        .animation(.spring(response: 0.26, dampingFraction: 0.86), value: dateFocused)
+        .padding(.top, showCalendar || effectiveDue != nil || showQuickPicks ? 8 : 0)
+        .animation(.spring(response: 0.26, dampingFraction: 0.86), value: showQuickPicks)
         .animation(.spring(response: 0.26, dampingFraction: 0.86), value: effectiveDue != nil)
     }
 
@@ -1425,6 +1443,7 @@ struct CapturePanel: View {
     }
 
     private func editDateText(_ value: String) {
+        guard value != dateText else { return }
         dateText = value
         let trimmed = value.trimmingCharacters(in: .whitespaces)
         let date = Capture.date(from: trimmed)
@@ -1433,12 +1452,13 @@ struct CapturePanel: View {
         if let date { calendarMonth = max(.now, date) }
     }
 
-    private func chip(_ label: String, on: Bool, accent: Color = Ink.brass, action: @escaping () -> Void) -> some View {
+    private func chip(_ label: String, on: Bool, accent: Color = Ink.brass, horizontalPadding: CGFloat = 6.5, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(label).font(Ink.rounded(10.5, .semibold)).lineLimit(1).fixedSize()
-                .padding(.horizontal, 6.5).frame(height: 22)
+                .padding(.horizontal, horizontalPadding).frame(height: 22)
                 .foregroundStyle(on ? Ink.buttonText : Ink.ivory.opacity(0.8))
                 .background(on ? accent : Ink.ivory.opacity(0.05), in: RoundedRectangle(cornerRadius: Self.chipRadius))
+                .contentShape(RoundedRectangle(cornerRadius: Self.chipRadius))
         }.buttonStyle(.plain)
     }
 
@@ -1484,7 +1504,7 @@ struct CapturePanel: View {
         draftID = UUID()
         model.draft = nil
         text = ""; detail = ""; parsed = Capture.parse(""); inlineDue = nil
-        due = nil; dateText = ""; dateBad = false; earlyDays = nil; showCalendar = false; touched = false; applyDefaults()
+        due = nil; dateText = ""; dateBad = false; earlyDays = nil; showCalendar = false; showQuickPicks = false; touched = false; applyDefaults()
         withAnimation(.spring(response: 0.3)) { model.captureOpen = false }
     }
 
@@ -1516,6 +1536,13 @@ private struct CaptureKeyCatcher: NSViewRepresentable {
 
     final class HookView: NSView {
         var handle: (NSEvent) -> Bool = { _ in false }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            super.viewWillMove(toWindow: newWindow)
+            if newWindow == nil {
+                (window as? CaptureKeyWindow)?.captureKeyHandler = nil
+            }
+        }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()

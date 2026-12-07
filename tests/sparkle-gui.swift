@@ -165,6 +165,17 @@ import Foundation
             finish("ERROR: Could not create failed-capture fixture: \(error)")
             return
         }
+        let statusItem = delegate.flatMap { Mirror(reflecting: $0).descendant("item") as? NSStatusItem }
+        if statusItem?.button?.window != nil {
+            _ = delegate?.perform(Selector(("togglePanel")))
+        }
+        let panel = delegate.flatMap { Mirror(reflecting: $0).descendant("panel") as? PopupPanel }
+        if statusItem?.button?.window != nil {
+            guard let panel, panel.isVisible, panel.level == .popUpMenu else {
+                finish("ERROR: Popup panel did not open before failed capture")
+                return
+            }
+        }
         let draft = Thing(title: "Retained hatch capture")
         let description = "Keep the capture"
         model.openCapture(.popup)
@@ -180,10 +191,22 @@ import Foundation
                 self.finish("ERROR: Cancelling Quit discarded the hatch")
                 return
             }
+            if let panel {
+                guard panel.isVisible && panel.level == .popUpMenu && model.popupVisible && model.isCapturing(in: .popup) else {
+                    self.finish("ERROR: Cancelling Quit hid or did not restore the popup panel")
+                    return
+                }
+            }
             self.cancelTermination("staged restart asked before discarding the hatch") {
                 guard model.captureState?.text == draft.title && model.captureState?.detail == description else {
                     self.finish("ERROR: Cancelling restart discarded the hatch")
                     return
+                }
+                if let panel {
+                    guard panel.isVisible && panel.level == .popUpMenu && model.popupVisible && model.isCapturing(in: .popup) else {
+                        self.finish("ERROR: Cancelling restart hid or did not restore the popup panel")
+                        return
+                    }
                 }
                 do {
                     try FileManager.default.removeItem(at: sidecar)
@@ -212,6 +235,13 @@ import Foundation
                     if buttons.contains(where: { $0.title == "Quit Anyway" }),
                        let cancel = buttons.first(where: { $0.title == "Cancel" }) {
                         timer.invalidate()
+                        if let panel = self.delegate.flatMap({ Mirror(reflecting: $0).descendant("panel") as? PopupPanel }),
+                           panel.isVisible {
+                            if panel.level.rawValue >= window.level.rawValue {
+                                self.finish("ERROR: Popup panel level \(panel.level.rawValue) covered confirmation alert level \(window.level.rawValue)")
+                                return
+                            }
+                        }
                         self.record(message)
                         cancel.performClick(nil)
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: resume)

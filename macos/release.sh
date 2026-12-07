@@ -138,7 +138,7 @@ version="$bundle_version"
 if [[ -n "$requested_version" ]]; then
     requested_version="${requested_version#v}"
     if [[ "$requested_version" != "$bundle_version" ]]; then
-        printf 'Requested version %s does not match macos/build.sh (%s)\n' "$requested_version" "$bundle_version" >&2
+        printf 'Requested version %s does not match macos/version.env (%s)\n' "$requested_version" "$bundle_version" >&2
         exit 1
     fi
 fi

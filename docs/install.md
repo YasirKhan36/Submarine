@@ -93,7 +93,7 @@ bash macos/install.sh --uninstall    # if built from source (add --applications 
 
 Uninstalling the app leaves your sea behind in case you reinstall later. Everything Submarine saves lives in two places:
 
-- Your sea file, buoy stacks, and optional MCP launcher: `~/Library/Application Support/Submarine`
+- Your sea file, buoy stacks, descriptions, and optional MCP launcher: `~/Library/Application Support/Submarine`
 - Your preferences: `~/Library/Preferences/local.submarine.plist`
 
 To remove everything cleanly:

@@ -44,6 +44,7 @@ final class PopupPanel: NSPanel, CaptureKeyWindow {
     private var window: NSWindow?
     private var outsideClick: Any?
     private var confirmingTermination = false
+    private var restoringPanelAfterCancel = false
     private var workspaceObservers: [NSObjectProtocol] = []
     private var appObservers: [NSObjectProtocol] = []
 
@@ -216,7 +217,10 @@ final class PopupPanel: NSPanel, CaptureKeyWindow {
         guard !writesSaved || hasDraft else { return .terminateNow }
 
         confirmingTermination = true
+        let restorePanelLevel = panel?.isVisible == true ? panel?.level : nil
+        if restorePanelLevel != nil { panel?.level = .normal }
         defer { confirmingTermination = false }
+        NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         if writesSaved {
             alert.messageText = "Discard the capture draft?"
@@ -229,7 +233,21 @@ final class PopupPanel: NSPanel, CaptureKeyWindow {
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Quit Anyway")
         if alert.runModal() == .alertSecondButtonReturn { return .terminateNow }
-        if model.isCapturing(in: .popup) { panel?.makeKeyAndOrderFront(nil) }
+        if let restorePanelLevel, let panel {
+            restoringPanelAfterCancel = true
+            panel.level = restorePanelLevel
+            panel.makeKeyAndOrderFront(nil)
+            DispatchQueue.main.async { [weak self, weak panel] in
+                guard let self else { return }
+                if let panel, panel.isVisible {
+                    panel.level = restorePanelLevel
+                    panel.makeKeyAndOrderFront(nil)
+                }
+                self.restoringPanelAfterCancel = false
+            }
+        } else if model.isCapturing(in: .popup) {
+            panel?.makeKeyAndOrderFront(nil)
+        }
         return .terminateCancel
     }
 
@@ -255,7 +273,7 @@ final class PopupPanel: NSPanel, CaptureKeyWindow {
         workspaceObservers.append(ws.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.hidePanel() }
         })
-        appObservers.append(NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+        appObservers.append(NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: nil) { [weak self] _ in
             MainActor.assumeIsolated { self?.hidePanel() }
         })
     }
@@ -308,7 +326,7 @@ final class PopupPanel: NSPanel, CaptureKeyWindow {
     }
 
     private func hidePanel() {
-        guard !confirmingTermination else { return }
+        guard !confirmingTermination && !restoringPanelAfterCancel else { return }
         if panel?.isVisible == true { Tips.shared.popupClosed() }
         panel?.orderOut(nil)
         model.popupVisible = false
@@ -360,13 +378,13 @@ final class PopupPanel: NSPanel, CaptureKeyWindow {
             return true
         }
         panel.contentView = NSHostingView(rootView: PopupRoot(model: model, updates: updates))
-        NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: panel, queue: .main) { [weak self] _ in
+        appObservers.append(NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: panel, queue: nil) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 if (NSEvent.pressedMouseButtons & 1) != 0 && self.isOnStatusButton(NSEvent.mouseLocation) { return }
                 self.hidePanel()
             }
-        }
+        })
         return panel
     }
 

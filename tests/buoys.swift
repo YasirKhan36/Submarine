@@ -478,6 +478,8 @@ import SpriteKit
         precondition(model.things.count == 9 && model.gone.count == 2 && model.lastGone?.stack != nil)
         model.undo()
         precondition(model.things.count == 11 && model.gone.isEmpty && model.buoyStacks.count == 4)
+        precondition(model.arrivals[top.id]?.external == false && model.arrivals[bottom.id]?.external == false,
+                     "Group Undo must arrive locally rather than as an external radio ping")
         advance(80)
 
         let vessel = find(SubmarineNode.self, in: ocean) { _ in true }!
@@ -546,8 +548,9 @@ import SpriteKit
         var first = task("Check the weather station", due: Date() + 86_400 * 12, pinned: false)
         var second = task("Locate the replacement sensor", due: Date() + 86_400 * 28, pinned: false)
         var creature = task("An underwater idea", due: Date() + 86_400 * 19, pinned: false)
+        let surfaced = task("Clear the deck hatch", pinned: true)
         first.earlyDays = 0; second.earlyDays = 0; creature.earlyDays = 0; creature.kind = .idea
-        try store.transact { $0.add(first); $0.add(second); $0.add(creature) }
+        try store.transact { $0.add(first); $0.add(second); $0.add(creature); $0.add(surfaced) }
         let model = SeaModel(store: store)
         let size = SeaScene.popupSize
         let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -5000, y: -5000), size: size),
@@ -616,6 +619,11 @@ import SpriteKit
                      "Beam failed to acquire the newly selected buoy")
         model.selectedID = creature.id
         precondition(!ocean.headlampAim.followsBuoy)
+        model.selectedID = surfaced.id
+        precondition(!ocean.headlampAim.followsBuoy, "Diving headlamp must not follow a surfaced task")
+        advance(45)
+        precondition(ship.y > live(surfaced).y + 80,
+                     "Selecting a surface task while diving must not pull the submarine up to the waterline")
         model.selectedID = nil
         precondition(!ocean.headlampAim.followsBuoy && abs(ocean.headlampAim.point!.x - 318) < 0.1)
         model.selectedID = second.id

@@ -68,13 +68,20 @@ def verify_dmg(dmg_path: Path, throwaway_home: Path):
     assert dmg_path.is_file() and dmg_path.stat().st_size > 0, f"Missing or empty DMG: {dmg_path}"
     mount_point, dev_entry = attach_dmg(dmg_path)
     try:
-        # 1. Submarine.app bundle, icon, code signature, and runnable binary
+        # 1. Volume name, Submarine.app bundle, icon, code signature, and runnable binary
+        ver = bundle_setting("CFBundleShortVersionString")
+        build = bundle_setting("CFBundleVersion")
+        assert re.fullmatch(rf"Submarine {re.escape(ver)}( \d+)?", mount_point.name), (
+            f"Unexpected DMG volume name: {mount_point.name!r} (expected 'Submarine {ver}')"
+        )
         app = mount_point / "Submarine.app"
         assert app.is_dir() and not app.is_symlink(), f"Expected Submarine.app directory in {mount_point}"
         info = plistlib.loads((app / "Contents" / "Info.plist").read_bytes())
         assert info.get("CFBundleIdentifier") == "local.submarine", info
         assert info.get("CFBundleExecutable") == "submarine", info
         assert info.get("CFBundleIconFile") == "AppIcon", info
+        assert info.get("CFBundleShortVersionString") == ver, info
+        assert info.get("CFBundleVersion") == build, info
         icon = app / "Contents" / "Resources" / "AppIcon.icns"
         assert icon.is_file() and icon.stat().st_size > 0, "Missing AppIcon.icns inside mounted app"
         run(["codesign", "--verify", "--strict", str(app)])

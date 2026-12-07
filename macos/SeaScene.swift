@@ -1412,9 +1412,9 @@ final class SeaView: SKView {
     /// shared, but the camera and buoy positions belong to this particular sea.
     var headlampAim: (point: CGPoint?, followsBuoy: Bool) {
         let diving = mode == .popup ? depthMode == .under : camY > 12
-        if diving, isSceneVisible, !captureHere,
+        if diving, isSceneVisible, !captureHere, grab?.moved != true,
            let selected = model.selected, selected.kind == .task,
-           let buoy = nodes[selected.id], buoy.kind == .task, buoy.parent != nil,
+           let buoy = nodes[selected.id], buoy.kind == .task, !buoy.wasUp, buoy.parent != nil,
            !buoy.isHidden, !buoy.leaving, !buoy.carried, buoy.birth == nil {
             return (CGPoint(x: buoy.x, y: buoy.y), true)
         }
@@ -2376,7 +2376,9 @@ final class SeaView: SKView {
         let lane = useClearLane
             ? clearSubLane(aroundY: subTargetY, minX: subMinX, maxX: subMaxX, hullHalfW: subHalfW)
             : (homeX: dockX, patrolHalf: 0)
-        let lampHomeY = aim.followsBuoy ? (aim.point?.y ?? subTargetY) : subTargetY
+        let lampHomeY = aim.followsBuoy
+            ? min(bottomY - 58, max(subY, aim.point?.y ?? subTargetY))
+            : subTargetY
         sub.update(clock: clock, dt: dt, docked: captureHere, homeX: lane.homeX, homeY: lampHomeY,
                    patrolHalfWidth: captureHere ? 0 : lane.patrolHalf, minX: subMinX, maxX: subMaxX,
                    swellOffset: subSwellY, swellSlope: subSwellSlope,

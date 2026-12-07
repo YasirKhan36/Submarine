@@ -168,8 +168,8 @@ case "$mode" in
         # The drag-to-Applications installer: the app, an Applications shortcut, and a background with an arrow and
         # a plain note about macOS's first-open check. Laid out by dmgbuild (no Finder scripting, so no permission
         # prompts), installed once into a local virtual environment and pinned.
-        version="$(sed -n 's/.*CFBundleShortVersionString.*<string>\([^<]*\)<\/string>.*/\1/p' build.sh | head -n 1)"
-        version="${version:-1.0.0}"
+        source "$script_dir/version.env"
+        version="${SUBMARINE_VERSION:-1.0.0}"
         if [[ -z "$dmg_output" ]]; then
             dmg_output="$repo_root/.build/Submarine-${version}.dmg"
         elif [[ "$dmg_output" != /* ]]; then
