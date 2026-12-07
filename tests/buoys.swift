@@ -810,12 +810,16 @@ import SpriteKit
             return (t.x - o.x) * (ship.x < t.x ? 1 : -1) > 0
         }
         for _ in 0..<360 where !lensBehindTarget() { advance(1) }
+        // Once the buoy is ahead of the lens the beam still has to swing round, so let it settle before measuring.
+        func beamError() -> CGFloat {
+            let target = ocean.headlampAim.point!, origin = ship.bowLensWorld
+            let error = ship.beamWorldAngle - atan2(target.y - origin.y, target.x - origin.x)
+            return abs(atan2(sin(error), cos(error)))
+        }
+        for _ in 0..<120 where !(lensBehindTarget() && beamError() < 0.35) { advance(1) }
         verifiesTarget(first)
-        let target = ocean.headlampAim.point!, origin = ship.bowLensWorld
         precondition(lensBehindTarget(), "Buoy must be beyond the lens")
-        let expected = atan2(target.y - origin.y, target.x - origin.x)
-        let error = ship.beamWorldAngle - expected
-        precondition(abs(atan2(sin(error), cos(error))) < 0.35, "Beam failed to turn toward the buoy")
+        precondition(beamError() < 0.35, "Beam failed to turn toward the buoy")
 
         model.selectedID = second.id
         verifiesTarget(second)
